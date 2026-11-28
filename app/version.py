@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 
-APP_VERSION = "1.0.9"
+APP_VERSION = "1.0.10"
 
 _DEFAULT_REPO = "MOSSDATA-NETWORK/tg-group-guard"
 

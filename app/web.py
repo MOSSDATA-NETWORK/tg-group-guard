@@ -89,6 +89,35 @@ async def _run_updater_task(coro, status_info: dict, label: str) -> None:
         status_info.setdefault("log", []).append(f"❌ 内部错误：{exc!r}")
 
 
+def _spawn_web_task(app: FastAPI, coro, label: str) -> asyncio.Task:
+    """派生后台收尾协程并持有强引用，防止 GC 提前回收，异常统一记日志。"""
+    tasks: set[asyncio.Task] = app.state.background_tasks
+
+    async def _runner() -> None:
+        try:
+            await coro
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # pragma: no cover - 后台兜底
+            logger.warning("%s后台任务异常: %r", label, exc, exc_info=True)
+
+    task = asyncio.create_task(_runner())
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+    return task
+
+
+async def _finalize_verification_notifications(
+    bot,
+    record: VerificationRecord,
+    announce_ttl: Optional[int],
+) -> None:
+    """验证解禁并落库后的异步收尾：删旧提示 + 发欢迎公告，避免阻塞 HTTP 响应。"""
+    await delete_prompt_message(bot, record)
+    await notify_verification_success(bot, record)
+    await announce_group_success(bot, record, announce_ttl)
+
+
 def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI:
     app = FastAPI(title="Telegram Join Verification")
 
@@ -108,6 +137,7 @@ def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI
     app.state.admin_sessions = {}
     app.state.admin_user_sessions = {}  # user_id -> deque[token]
     app.state.rate_buckets = {}  # ip -> (window_start_ts, count)
+    app.state.background_tasks = set()  # 后台收尾任务强引用集合,防 GC 提前回收
 
     app.add_middleware(_SecurityHeadersMiddleware)
     app.add_middleware(_AdminRateLimitMiddleware)
@@ -956,8 +986,10 @@ def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="验证链接无效")
 
         now = datetime.now(tz=UTC)
-        if record.status != "pending":
+        if record.status == "verified":
             return JSONResponse({"status": "already_verified"})
+        if record.status != "pending":
+            return JSONResponse({"status": "expired"})
 
         # token 级串行化,防止并发请求重复执行 lift_restrictions / announce;
         # 过期处理也在锁内进行(与清理器、admin 回调共用同一把锁),
@@ -967,30 +999,59 @@ def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI
             async with token_lock:
                 # 二次确认,避免前一个并发请求已处理
                 record2 = await store.get(token)
-                if record2 is None or record2.status != "pending":
+                if record2 is None or record2.status == "verified":
                     return JSONResponse({"status": "already_verified"})
-                if record2.expire_at <= datetime.now(tz=UTC):
-                    await store.mark_failed(token, datetime.now(tz=UTC))
-                    _record_verification_metric(app, "expired")
-                    await ban_and_cleanup(
-                        app.state.bot, store, record2, reason="expired_via_web"
-                    )
+                if record2.status != "pending":
+                    return JSONResponse({"status": "expired"})
+                expired_now = datetime.now(tz=UTC)
+                if record2.expire_at <= expired_now:
+                    marked = await store.mark_failed(token, expired_now)
+                    if marked:
+                        _record_verification_metric(app, "expired")
+                        try:
+                            await store.record_verification_event(
+                                chat_id=record2.chat_id,
+                                user_id=record2.user_id,
+                                username=record2.username,
+                                event="expired",
+                                created_at=expired_now,
+                            )
+                        except Exception as exc:  # pragma: no cover - 日志失败不阻断
+                            logger.warning(
+                                "记录过期事件失败 chat_id=%s user_id=%s error=%r",
+                                record2.chat_id,
+                                record2.user_id,
+                                exc,
+                                exc_info=True,
+                            )
+                        _spawn_web_task(
+                            app,
+                            ban_and_cleanup(
+                                app.state.bot, store, record2, reason="expired_via_web"
+                            ),
+                            "过期验证清理",
+                        )
                     return JSONResponse({"status": "expired"})
 
                 # 先解禁、后落库:解禁失败时记录保持 pending,用户可重试;
                 # 若先落库再解禁失败,记录停在 verified,用户会被永久禁言且无恢复路径
                 success = await lift_restrictions(app.state.bot, record2)
                 if not success:
-                    await notify_admins(
-                        app.state.bot,
-                        settings,
-                        f"⚠️ 用户 {record2.user_id} 完成验证但解除禁言失败"
-                        f"(机器人权限不足或网络异常)，请检查机器人权限后让用户重试。",
+                    # 异步通知管理员,避免 Telegram 抖动时通知循环把 500 响应拖成 504
+                    _spawn_web_task(
+                        app,
+                        notify_admins(
+                            app.state.bot,
+                            settings,
+                            f"⚠️ 用户 {record2.user_id} 完成验证但解除禁言失败"
+                            f"(机器人权限不足或网络异常)，请检查机器人权限后让用户重试。",
+                        ),
+                        "解禁失败管理通知",
                     )
                     return JSONResponse(
                         {
                             "status": "bot_error",
-                            "message": "机器人暂时无法解除限制，请稍后重新打开本页面重试，或联系管理员。",
+                            "message": "机器人暂时无法解除限制，请稍后重试，或联系管理员。",
                         },
                         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     )
@@ -1003,13 +1064,6 @@ def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI
                 record2.status = "verified"
                 record2.verified_at = now
 
-                await delete_prompt_message(app.state.bot, record2)
-                await notify_verification_success(app.state.bot, record2)
-                await announce_group_success(
-                    app.state.bot,
-                    record2,
-                    resolve_chat(settings, record2.chat_id, "message_ttl_seconds"),
-                )
                 try:
                     await store.record_verification_event(
                         chat_id=record2.chat_id,
@@ -1019,8 +1073,7 @@ def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI
                         created_at=now,
                     )
                 except Exception as exc:  # pragma: no cover - 日志失败不阻断
-                    import logging as _log
-                    _log.getLogger(__name__).warning(
+                    logger.warning(
                         "记录验证成功事件失败 chat_id=%s user_id=%s error=%r",
                         record2.chat_id,
                         record2.user_id,
@@ -1028,6 +1081,16 @@ def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI
                         exc_info=True,
                     )
                 await store.delete(token)
+                # 删旧提示与群欢迎公告放后台异步执行,解禁并落库后立刻返回响应,
+                # 避免连续多次 Telegram API 调用拖死 HTTP 请求触发反代 504 超时
+                announce_ttl = resolve_chat(settings, record2.chat_id, "message_ttl_seconds")
+                _spawn_web_task(
+                    app,
+                    _finalize_verification_notifications(
+                        app.state.bot, record2, announce_ttl
+                    ),
+                    "验证成功群通知",
+                )
         finally:
             # 异常路径也要释放,避免 _token_locks 常驻残留
             await store.release_token_lock(token)
@@ -1047,14 +1110,13 @@ def _build_template_context(
         show_button = False
     else:
         now = datetime.now(tz=UTC)
-        if record.status != "pending":
+        if record.status == "verified":
             message = "该链接已验证成功，可返回 Telegram。"
             show_button = False
-        elif record.expire_at <= now:
-            message = "验证链接已过期，请回到 Telegram 重新获取。"
+        elif record.status != "pending" or record.expire_at <= now:
+            message = "验证链接已过期，请回到 Telegram 重新加入群组获取。"
             show_button = False
         else:
-            _remaining = int((record.expire_at - now).total_seconds() // 60) or 1
             message = "请点击下方按钮完成验证。\n"
             show_button = True
 

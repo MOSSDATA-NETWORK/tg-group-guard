@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from aiogram import Bot, Router
 from aiogram.filters import CommandStart
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
@@ -46,6 +48,24 @@ def build_basic_router(services: BotServices) -> Router:
                 message.bot,
                 chat_id=message.chat.id,
                 text="该验证链接不属于你，请使用自己的链接进行验证。",
+                ttl=private_ttl,
+            )
+            return
+
+        if record.status == "verified":
+            await send_message_with_ttl(
+                message.bot,
+                chat_id=message.chat.id,
+                text="你已完成验证，无需重复操作。",
+                ttl=private_ttl,
+            )
+            return
+
+        if record.status != "pending" or record.expire_at <= datetime.now(tz=timezone.utc):
+            await send_message_with_ttl(
+                message.bot,
+                chat_id=message.chat.id,
+                text="验证链接已过期，请重新加入群组获取新的验证链接。",
                 ttl=private_ttl,
             )
             return

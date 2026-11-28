@@ -89,6 +89,14 @@ def build_verify_router(services: BotServices) -> Router:
             await callback.answer("仅待验证成员可使用此按钮。", show_alert=True)
             return
 
+        if record.status == "verified":
+            await callback.answer("你已完成验证，无需重复操作。", show_alert=True)
+            return
+
+        if record.status != "pending" or record.expire_at <= datetime.now(tz=timezone.utc):
+            await callback.answer("验证链接已过期，请重新加入群组获取新链接。", show_alert=True)
+            return
+
         bot_username = getattr(settings, "bot_username", "").strip()
         if not bot_username:
             logger.error("缺少 TELEGRAM_BOT_USERNAME 配置，无法生成深度链接。")

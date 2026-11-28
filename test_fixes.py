@@ -1962,6 +1962,397 @@ async def test_ban_sender_chat_quiet():
     print("PASS: 频道身份 ban_sender_chat(成功/异常静默)正确")
 
 
+def test_templates_no_blocking_google_fonts():
+    """验证页与后台模板不引入阻塞渲染的 Google Fonts 外链,且前端具备超时与重试能力。"""
+    templates_dir = Path(__file__).parent / "app" / "templates"
+    for name in ("verify.html", "admin_login.html", "admin_dashboard.html"):
+        html = (templates_dir / name).read_text(encoding="utf-8")
+        assert "fonts.googleapis.com" not in html, f"{name} 仍引用 fonts.googleapis.com"
+        assert "fonts.gstatic.com" not in html, f"{name} 仍引用 fonts.gstatic.com"
+
+    verify_html = (templates_dir / "verify.html").read_text(encoding="utf-8")
+    assert "AbortController" in verify_html, "verify.html 缺少客户端请求超时控制"
+    assert "AbortError" in verify_html, "verify.html 缺少超时错误提示分支"
+    print("PASS: 全部模板已移除 Google Fonts 阻塞外链,验证页含超时与重试处理")
+
+
+async def test_verify_web_post_async_notifications_and_status():
+    """POST /verify/{token} 解禁后立即返回,不阻塞于删提示/群公告/管理通知;failed 返回 expired。"""
+    import time as _time
+    from types import SimpleNamespace as _SN
+
+    from app import web
+    from app.bot_components.verification import lift_restrictions
+    from app.storage import VerificationRecord
+
+    class _SlowPostBot:
+        def __init__(self, *, restrict_fail=False, restrict_delay=0.0):
+            self.restrict_fail = restrict_fail
+            self.restrict_delay = restrict_delay
+            self.deleted = []
+            self.sent = []
+            self.restricted = []
+
+        async def restrict_chat_member(self, **kwargs):
+            if self.restrict_delay:
+                await asyncio.sleep(self.restrict_delay)
+            if self.restrict_fail:
+                raise RuntimeError("boom")
+            self.restricted.append(kwargs)
+
+        async def delete_message(self, chat_id, message_id):
+            await asyncio.sleep(0.5)
+            self.deleted.append((chat_id, message_id))
+
+        async def get_chat_member(self, chat_id, user_id):
+            await asyncio.sleep(0.5)
+            return _SN(user=_SN(full_name="Alice", username="alice"))
+
+        async def send_message(self, chat_id, text, **kwargs):
+            await asyncio.sleep(0.5)
+            self.sent.append((chat_id, text))
+            return _SN(message_id=99, chat=_SN(id=chat_id))
+
+    # ① lift_restrictions 超时快速返回 False
+    slow_restrict_bot = _SlowPostBot(restrict_delay=1.0)
+    t0 = _time.monotonic()
+    ok = await lift_restrictions(slow_restrict_bot, _SN(chat_id=-100, user_id=7), timeout=0.05)
+    assert ok is False and (_time.monotonic() - t0) < 0.4, "lift_restrictions 未按时超时返回 False"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = VerificationStore(Path(tmp) / "v.sqlite3")
+        await store.connect()
+        now = datetime.now(tz=timezone.utc)
+        settings = _SN(
+            admin_behind_proxy=False,
+            allowed_chat_ids={-100},
+            message_ttl_seconds=None,
+        )
+
+        # ② 正常验证:删提示+查昵称+发公告耗时 1.5s,但 POST 应在 0.3s 内返回 ok,后台照常完成
+        bot = _SlowPostBot()
+        app = web.create_web_app(settings, store, bot)
+        post_endpoint = next(
+            route.endpoint
+            for route in app.routes
+            if getattr(route, "path", None) == "/verify/{token}" and "POST" in getattr(route, "methods", set())
+        )
+        await store.create(
+            VerificationRecord(
+                token="tok_fast",
+                chat_id=-100,
+                user_id=42,
+                username="alice",
+                status="pending",
+                created_at=now,
+                expire_at=now + timedelta(seconds=600),
+                verified_at=None,
+                prompt_message_id=11,
+            )
+        )
+        t1 = _time.monotonic()
+        resp = await post_endpoint("tok_fast")
+        elapsed = _time.monotonic() - t1
+        assert resp.status_code == 200 and json.loads(resp.body)["status"] == "ok"
+        assert elapsed < 0.3, f"POST /verify 不应等待后台通知,实际耗时 {elapsed:.2f}s"
+        assert await store.get("tok_fast") is None
+        if app.state.background_tasks:
+            await asyncio.gather(*list(app.state.background_tasks))
+        assert bot.deleted == [(-100, 11)], bot.deleted
+        assert len(bot.sent) == 1 and "Alice" in bot.sent[0][1], bot.sent
+
+        # ③ 解禁失败:不等待 notify_admins 的慢 send_message,快速返回 500 且记录保持 pending
+        bot_fail = _SlowPostBot(restrict_fail=True)
+        app_fail = web.create_web_app(settings, store, bot_fail)
+        post_fail = next(
+            route.endpoint
+            for route in app_fail.routes
+            if getattr(route, "path", None) == "/verify/{token}" and "POST" in getattr(route, "methods", set())
+        )
+        await store.create(
+            VerificationRecord(
+                token="tok_retry",
+                chat_id=-100,
+                user_id=43,
+                username="bob",
+                status="pending",
+                created_at=now,
+                expire_at=now + timedelta(seconds=600),
+                verified_at=None,
+                prompt_message_id=12,
+            )
+        )
+        t2 = _time.monotonic()
+        resp_fail = await post_fail("tok_retry")
+        elapsed_fail = _time.monotonic() - t2
+        assert resp_fail.status_code == 500 and json.loads(resp_fail.body)["status"] == "bot_error"
+        assert elapsed_fail < 0.3, f"解禁失败不应阻塞在管理通知,实际耗时 {elapsed_fail:.2f}s"
+        still_pending = await store.get("tok_retry")
+        assert still_pending is not None and still_pending.status == "pending"
+        if app_fail.state.background_tasks:
+            await asyncio.gather(*list(app_fail.state.background_tasks))
+
+        # ④ status == 'failed' 应返回 expired 而非 already_verified
+        failed_rec = VerificationRecord(
+            token="tok_failed",
+            chat_id=-100,
+            user_id=44,
+            username="carl",
+            status="failed",
+            created_at=now - timedelta(minutes=20),
+            expire_at=now - timedelta(minutes=10),
+            verified_at=now - timedelta(minutes=10),
+            prompt_message_id=None,
+        )
+        await store.create(failed_rec)
+        resp_failed = await post_endpoint("tok_failed")
+        assert json.loads(resp_failed.body)["status"] == "expired"
+        ctx = web._build_template_context(_SN(), failed_rec)
+        assert ctx["show_button"] is False and "已过期" in ctx["message"]
+        await store.close()
+    print("PASS: Web /verify 异步收尾不阻塞、解禁超时兜底与 failed 状态判定正确")
+
+
+async def test_rejoin_expired_and_valid_pending_tokens():
+    """重进群:已过期 pending 重建新 token(不再复用过期链接);未过期 pending 续期并刷新防重发窗口。"""
+    from types import SimpleNamespace as _SN
+
+    from app.bot_components.verification import process_new_member
+    from app.storage import VerificationRecord
+
+    class _Bot:
+        def __init__(self):
+            self.sent = []
+            self.deleted = []
+
+        async def restrict_chat_member(self, **kwargs):
+            pass
+
+        async def delete_message(self, chat_id, message_id):
+            self.deleted.append((chat_id, message_id))
+
+        async def send_message(self, chat_id, text, **kwargs):
+            self.sent.append((chat_id, text, kwargs.get("reply_markup")))
+            return _SN(message_id=100 + len(self.sent), chat=_SN(id=chat_id))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = VerificationStore(Path(tmp) / "r.sqlite3")
+        await store.connect()
+        bot = _Bot()
+        settings = _SN(
+            message_ttl_seconds=None,
+            verification_timeout_seconds=600,
+            bot_username="dummybot",
+        )
+        now = datetime.now(tz=timezone.utc)
+
+        # ① 已过期 pending 记录:重进群必须销毁旧 token 并生成新有效 token
+        await store.create(
+            VerificationRecord(
+                token="old_expired_tok",
+                chat_id=-100,
+                user_id=51,
+                username="u51",
+                status="pending",
+                created_at=now - timedelta(seconds=700),
+                expire_at=now - timedelta(seconds=100),
+                verified_at=None,
+                prompt_message_id=50,
+            )
+        )
+        member51 = _SN(id=51, username="u51", full_name="User 51")
+        await process_new_member(bot, store, settings, chat_id=-100, chat_title="群", member=member51)
+        assert await store.get("old_expired_tok") is None, "旧过期 token 未被删除"
+        fresh = await store.get_pending(-100, 51)
+        assert fresh is not None and fresh.token != "old_expired_tok", "未重建新 token"
+        assert fresh.expire_at > datetime.now(tz=timezone.utc) + timedelta(seconds=500)
+        assert (-100, 50) in bot.deleted, "旧过期提示消息未清理"
+
+        # ② 未过期 pending 记录(仅剩 10s,且超过 30s 窗口):重进群续期并刷新 created_at(抑制重进双事件)
+        await store.create(
+            VerificationRecord(
+                token="valid_tok",
+                chat_id=-100,
+                user_id=52,
+                username="u52",
+                status="pending",
+                created_at=now - timedelta(seconds=590),
+                expire_at=now + timedelta(seconds=10),
+                verified_at=None,
+                prompt_message_id=60,
+            )
+        )
+        member52 = _SN(id=52, username="u52", full_name="User 52")
+        before_sent = len(bot.sent)
+        await asyncio.gather(
+            process_new_member(bot, store, settings, chat_id=-100, chat_title="群", member=member52),
+            process_new_member(bot, store, settings, chat_id=-100, chat_title="群", member=member52),
+        )
+        assert len(bot.sent) == before_sent + 1, "重进双事件不应重复发送两条提示"
+        refreshed = await store.get("valid_tok")
+        assert refreshed is not None
+        assert refreshed.expire_at > datetime.now(tz=timezone.utc) + timedelta(seconds=500), "未续期"
+        await store.close()
+    print("PASS: 重进群过期 token 重建与未过期 token 续期(含双事件抑制)正确")
+
+
+async def test_expired_token_rejected_in_callback_and_start():
+    """群按钮回调与私聊 /start verify_ 应直接拦截已过期 token,不再下发死链。"""
+    from types import SimpleNamespace as _SN
+
+    from app.routers.basic import build_basic_router
+    from app.routers.verify import build_verify_router
+    from app.storage import VerificationRecord
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = VerificationStore(Path(tmp) / "cb.sqlite3")
+        await store.connect()
+        now = datetime.now(tz=timezone.utc)
+        await store.create(
+            VerificationRecord(
+                token="exp_tok",
+                chat_id=-100,
+                user_id=77,
+                username="u77",
+                status="pending",
+                created_at=now - timedelta(seconds=700),
+                expire_at=now - timedelta(seconds=100),
+                verified_at=None,
+                prompt_message_id=None,
+            )
+        )
+        settings = _SN(
+            bot_username="dummybot",
+            verify_base_url="https://example.com",
+            allowed_chat_ids=set(),
+            message_ttl_seconds=None,
+        )
+        services = _SN(settings=settings, store=store)
+
+        # 群按钮回调
+        v_router = build_verify_router(services)
+        cb_handler = next(
+            h.callback for h in v_router.callback_query.handlers if h.callback.__name__ == "handle_verify_callback"
+        )
+        answers = []
+
+        class _Callback:
+            data = "verify:start:exp_tok"
+            from_user = _SN(id=77)
+            message = _SN(chat=_SN(id=-100))
+
+            async def answer(self, text="", **kwargs):
+                answers.append((text, kwargs))
+
+        await cb_handler(_Callback())
+        assert len(answers) == 1 and "已过期" in answers[0][0] and "url" not in answers[0][1], answers
+
+        # 私聊 /start verify_exp_tok
+        b_router = build_basic_router(services)
+        start_handler = next(
+            h.callback for h in b_router.message.handlers if h.callback.__name__ == "handle_start"
+        )
+        sent = []
+
+        class _Bot:
+            async def send_message(self, chat_id, text, **kwargs):
+                sent.append((chat_id, text, kwargs))
+                return _SN(message_id=1, chat=_SN(id=chat_id))
+
+        bot = _Bot()
+        msg = _SN(
+            bot=bot,
+            chat=_SN(id=77, type="private"),
+            from_user=_SN(id=77, is_bot=False),
+            text="/start verify_exp_tok",
+            message_id=1,
+        )
+        await start_handler(msg, bot)
+        assert len(sent) == 1 and "已过期" in sent[0][1] and "reply_markup" not in sent[0][2], sent
+        await store.close()
+    print("PASS: 回调按钮与私聊深链均拦截已过期 token")
+
+
+async def test_cleanup_scheduler_resilient_to_exceptions():
+    """清理器容错:ban 遇 Forbidden/异常不崩溃、单条异常不影响同批、调度循环遇异常自动继续下周期。"""
+    from types import SimpleNamespace as _SN
+
+    from aiogram.exceptions import TelegramForbiddenError
+
+    from app.bot_components import verification as vmod
+    from app.storage import VerificationRecord
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = VerificationStore(Path(tmp) / "cl.sqlite3")
+        await store.connect()
+        now = datetime.now(tz=timezone.utc)
+        for idx in (1, 2, 3):
+            await store.create(
+                VerificationRecord(
+                    token=f"exp_{idx}",
+                    chat_id=-100,
+                    user_id=idx,
+                    username=f"u{idx}",
+                    status="pending",
+                    created_at=now - timedelta(hours=2),
+                    expire_at=now - timedelta(hours=1),
+                    verified_at=None,
+                    prompt_message_id=None,
+                )
+            )
+
+        banned = []
+
+        class _FlakyBot:
+            async def ban_chat_member(self, chat_id, user_id, **kwargs):
+                if user_id == 1:
+                    raise TelegramForbiddenError(method=None, message="bot was kicked")
+                if user_id == 2:
+                    raise RuntimeError("transient network error")
+                banned.append(user_id)
+
+            async def unban_chat_member(self, chat_id, user_id, **kwargs):
+                pass
+
+            async def get_chat(self, chat_id):
+                return _SN(linked_chat_id=None)
+
+        await vmod.cleanup_expired_records(_FlakyBot(), store)
+        assert banned == [3], f"前两条异常不应阻断第 3 条清理: {banned}"
+        assert (
+            await store.get("exp_1") is None
+            and await store.get("exp_2") is None
+            and await store.get("exp_3") is None
+        )
+
+        # run_cleanup_scheduler: 第 1 周期抛异常,第 2 周期必须继续执行而不是永久退出
+        calls = 0
+        done_event = asyncio.Event()
+        original_cleanup = vmod.cleanup_expired_records
+
+        async def _flaky_cleanup(bot, st, metrics=None):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("模拟瞬时 DB/网络异常")
+            done_event.set()
+
+        vmod.cleanup_expired_records = _flaky_cleanup
+        task = asyncio.create_task(vmod.run_cleanup_scheduler(_FlakyBot(), store, interval_seconds=0.02))
+        try:
+            await asyncio.wait_for(done_event.wait(), timeout=2.0)
+            assert calls >= 2
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            vmod.cleanup_expired_records = original_cleanup
+        await store.close()
+    print("PASS: 过期清理调度器异常隔离与周期自愈正常")
+
+
 async def main():
     await test_summarize_metrics_keyerror()
     await test_recent_events_default_30d()
@@ -2014,6 +2405,11 @@ async def main():
     await test_sync_ban_to_linked_channel()
     await test_linked_sync_toggle()
     await test_ban_sender_chat_quiet()
+    test_templates_no_blocking_google_fonts()
+    await test_verify_web_post_async_notifications_and_status()
+    await test_rejoin_expired_and_valid_pending_tokens()
+    await test_expired_token_rejected_in_callback_and_start()
+    await test_cleanup_scheduler_resilient_to_exceptions()
     print("\n全部回归验证通过")
 
 

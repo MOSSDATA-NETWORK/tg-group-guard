@@ -345,6 +345,28 @@ class VerificationStore:
             return None
         return self._row_to_record(row)
 
+    async def refresh_pending(
+        self, token: str, *, created_at: datetime, expire_at: datetime
+    ) -> bool:
+        """为仍处于 pending 的验证记录续期并刷新创建时间（重进群场景）。"""
+        await self._ensure_connected()
+        async with self._lock:
+            result = await self._db.execute(
+                """
+                UPDATE verifications
+                SET created_at = ?, expire_at = ?
+                WHERE token = ? AND status = ?
+                """,
+                (
+                    int(created_at.timestamp()),
+                    int(expire_at.timestamp()),
+                    token,
+                    "pending",
+                ),
+            )
+            await self._db.commit()
+            return result.rowcount > 0
+
     async def mark_verified(self, token: str, verified_at: datetime) -> bool:
         await self._ensure_connected()
         async with self._lock:

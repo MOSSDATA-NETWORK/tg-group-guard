@@ -12,13 +12,17 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup, User
 
 from ..config import Settings
-from ..chat_settings import resolve_chat
 from ..storage import VerificationRecord, VerificationStore
 from .constants import UTC
 from .linked import sync_ban_to_linked_channel
 from .messaging import send_message_with_ttl
 
 logger = logging.getLogger(__name__)
+
+# Web 验证关键调用(解除禁言)的限时,避免 Telegram/代理卡顿拖死 HTTP 响应导致 504
+_TELEGRAM_VERIFY_CALL_TIMEOUT = 15.0
+# 非关键收尾调用(删提示、查昵称)的限时
+_TELEGRAM_OPTIONAL_CALL_TIMEOUT = 10.0
 
 
 def _is_benign_ban_skip(exc: TelegramBadRequest) -> bool:
@@ -79,9 +83,29 @@ async def ban_and_cleanup(
         )
         await store.delete(record.token)
         return False
-    except Exception:
+    except TelegramForbiddenError as exc:
+        logger.warning(
+            "无权限移除待验证用户（仅清理记录） chat_id=%s user_id=%s reason=%s error=%s",
+            record.chat_id,
+            record.user_id,
+            reason or "unspecified",
+            exc,
+        )
         await store.delete(record.token)
+        return False
+    except asyncio.CancelledError:
         raise
+    except Exception as exc:
+        logger.warning(
+            "移除待验证用户异常（已清理记录） chat_id=%s user_id=%s reason=%s error=%r",
+            record.chat_id,
+            record.user_id,
+            reason or "unspecified",
+            exc,
+            exc_info=True,
+        )
+        await store.delete(record.token)
+        return False
 
 
 async def cleanup_expired_records(bot: Bot, store: VerificationStore, metrics=None) -> None:
@@ -119,6 +143,17 @@ async def cleanup_expired_records(bot: Bot, store: VerificationStore, metrics=No
                     )
                 await delete_prompt_message(bot, record)
                 await ban_and_cleanup(bot, store, record, reason="expired")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # 单条记录异常不影响同批次其余过期记录的清理
+            logger.exception(
+                "处理单条过期验证记录异常 chat_id=%s user_id=%s token=%s error=%r",
+                record.chat_id,
+                record.user_id,
+                record.token,
+                exc,
+            )
         finally:
             # 异常路径也要释放,避免 _token_locks 常驻残留
             await store.release_token_lock(record.token)
@@ -130,14 +165,16 @@ async def run_cleanup_scheduler(
     interval_seconds: int,
     metrics=None,
 ) -> None:
-    try:
-        while True:
+    while True:
+        try:
             await cleanup_expired_records(bot, store, metrics=metrics)
-            await asyncio.sleep(interval_seconds)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        logger.exception("清理任务异常", exc_info=exc)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # 异常必须在循环内消化,否则一次瞬时网络/DB 异常会让清理任务永久停摆,
+            # 过期记录长期滞留为 pending
+            logger.exception("清理任务异常，将在下个周期重试", exc_info=exc)
+        await asyncio.sleep(interval_seconds)
 
 
 # 同一用户进群事件串行化 + 提示重发抑制窗口。
@@ -197,12 +234,17 @@ async def _process_new_member_inner(
     chat_title: Optional[str],
     member: User,
 ) -> None:
-    message_ttl = resolve_chat(settings, chat_id, "message_ttl_seconds")
     prompt_ttl = settings.verification_timeout_seconds
+    now = datetime.now(tz=UTC)
     existing = await store.get_pending(chat_id, member.id)
     if existing is not None:
-        age_seconds = (datetime.now(tz=UTC) - existing.created_at).total_seconds()
-        if age_seconds < _PROMPT_RESEND_SUPPRESS_SECONDS:
+        age_seconds = (now - existing.created_at).total_seconds()
+        suppress_seconds = (
+            min(_PROMPT_RESEND_SUPPRESS_SECONDS, prompt_ttl)
+            if prompt_ttl > 0
+            else _PROMPT_RESEND_SUPPRESS_SECONDS
+        )
+        if age_seconds < suppress_seconds:
             logger.info(
                 "待验证记录刚创建(%.1fs),判定为入群双事件重复触发,跳过重发提示 chat_id=%s user_id=%s token=%s",
                 age_seconds,
@@ -211,26 +253,67 @@ async def _process_new_member_inner(
                 existing.token,
             )
             return
-        logger.info(
-            "检测到已有待验证记录，重发提示 chat_id=%s user_id=%s token=%s",
-            chat_id,
-            member.id,
-            existing.token,
-        )
-        await restrict_pending_member(bot, chat_id, member.id)
-        prompt_message_id = await send_group_prompt(
-            bot=bot,
-            chat_id=chat_id,
-            chat_title=chat_title,
-            member=member,
-            settings=settings,
-            token=existing.token,
-            ttl=prompt_ttl,
-            store=store,
-        )
-        if prompt_message_id:
-            existing.prompt_message_id = prompt_message_id
-        return
+
+        # 与清理器/Web/管理员操作共用 token 锁,防止刚重进时清理器把旧 token 当成过期踢人
+        expired_to_cleanup: Optional[VerificationRecord] = None
+        refreshed_record: Optional[VerificationRecord] = None
+        token_lock = await store.acquire_token_lock(existing.token)
+        try:
+            async with token_lock:
+                current = await store.get(existing.token)
+                if current is not None and current.status == "pending":
+                    if current.expire_at <= now:
+                        # 旧记录已过期(例如清理任务尚未运行):销毁旧 token 并走下方重建新 token,
+                        # 绝不能把已过期 token 再发给重进群用户
+                        await store.delete(current.token)
+                        expired_to_cleanup = current
+                    else:
+                        # 未过期重进群:续期 expire_at 并刷新 created_at(避免重进双事件发两条提示,
+                        # 同时确保剩余有效期与新提示文案一致)
+                        new_expire_at = now + timedelta(
+                            seconds=settings.verification_timeout_seconds
+                        )
+                        if await store.refresh_pending(
+                            current.token,
+                            created_at=now,
+                            expire_at=new_expire_at,
+                        ):
+                            current.created_at = now
+                            current.expire_at = new_expire_at
+                            refreshed_record = current
+        finally:
+            await store.release_token_lock(existing.token)
+
+        if expired_to_cleanup is not None:
+            logger.info(
+                "检测到已过期的待验证记录，销毁并重建新 token chat_id=%s user_id=%s old_token=%s",
+                chat_id,
+                member.id,
+                expired_to_cleanup.token,
+            )
+            await delete_prompt_message(bot, expired_to_cleanup)
+        elif refreshed_record is not None:
+            logger.info(
+                "检测到已有待验证记录，已续期并重发提示 chat_id=%s user_id=%s token=%s",
+                chat_id,
+                member.id,
+                refreshed_record.token,
+            )
+            await delete_prompt_message(bot, refreshed_record)
+            await restrict_pending_member(bot, chat_id, member.id)
+            prompt_message_id = await send_group_prompt(
+                bot=bot,
+                chat_id=chat_id,
+                chat_title=chat_title,
+                member=member,
+                settings=settings,
+                token=refreshed_record.token,
+                ttl=prompt_ttl,
+                store=store,
+            )
+            if prompt_message_id:
+                refreshed_record.prompt_message_id = prompt_message_id
+            return
 
     if await store.delete_if_exists(chat_id, member.id):
         logger.info("清理旧验证记录 chat_id=%s user_id=%s，重新创建", chat_id, member.id)
@@ -384,7 +467,12 @@ async def send_group_prompt(
         return None
 
 
-async def lift_restrictions(bot: Bot, record: VerificationRecord) -> bool:
+async def lift_restrictions(
+    bot: Bot,
+    record: VerificationRecord,
+    *,
+    timeout: float = _TELEGRAM_VERIFY_CALL_TIMEOUT,
+) -> bool:
     permissions = ChatPermissions(
         can_send_messages=True,
         can_send_media_messages=True,
@@ -393,18 +481,23 @@ async def lift_restrictions(bot: Bot, record: VerificationRecord) -> bool:
         can_invite_users=True,
     )
     try:
-        await bot.restrict_chat_member(
-            chat_id=record.chat_id,
-            user_id=record.user_id,
-            permissions=permissions,
-            use_independent_chat_permissions=True,
+        await asyncio.wait_for(
+            bot.restrict_chat_member(
+                chat_id=record.chat_id,
+                user_id=record.user_id,
+                permissions=permissions,
+                use_independent_chat_permissions=True,
+            ),
+            timeout=timeout,
         )
         return True
+    except asyncio.CancelledError:
+        raise
     except TelegramBadRequest as exc:
         logger.warning("解除限制失败 chat_id=%s user_id=%s error=%s", record.chat_id, record.user_id, exc)
         return False
     except Exception as exc:
-        # 网络/服务端异常同样视为失败:记录保持 pending,用户可重试(解禁幂等)
+        # 网络/超时/服务端异常同样视为失败:记录保持 pending,用户可重试(解禁幂等)
         logger.warning(
             "解除限制异常 chat_id=%s user_id=%s error=%r",
             record.chat_id, record.user_id, exc, exc_info=exc,
@@ -425,12 +518,17 @@ async def _mention_html(bot: Bot, chat_id: int, user_id: int, username: Optional
     """
     name: Optional[str] = None
     try:
-        member = await bot.get_chat_member(chat_id, user_id)
+        member = await asyncio.wait_for(
+            bot.get_chat_member(chat_id, user_id),
+            timeout=_TELEGRAM_OPTIONAL_CALL_TIMEOUT,
+        )
         if member.user is not None:
             name = member.user.full_name or member.user.username
-    except (TelegramBadRequest, TelegramForbiddenError) as exc:
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
         logger.debug(
-            "取验证通过者昵称失败，回退到入库时的用户名 chat_id=%s user_id=%s error=%s",
+            "取验证通过者昵称失败，回退到入库时的用户名 chat_id=%s user_id=%s error=%r",
             chat_id,
             user_id,
             exc,
@@ -454,7 +552,9 @@ async def announce_group_success(
             disable_web_page_preview=True,
             ttl=ttl,
         )
-    except TelegramBadRequest as exc:
+    except asyncio.CancelledError:
+        raise
+    except (TelegramBadRequest, TelegramForbiddenError) as exc:
         logger.warning(
             "群内验证成功提示发送失败 chat_id=%s user_id=%s error=%s",
             record.chat_id,
@@ -462,15 +562,38 @@ async def announce_group_success(
             exc,
             exc_info=exc,
         )
+    except Exception as exc:
+        logger.warning(
+            "群内验证成功提示发送异常 chat_id=%s user_id=%s error=%r",
+            record.chat_id,
+            record.user_id,
+            exc,
+            exc_info=True,
+        )
 
 
 async def delete_prompt_message(bot: Bot, record: VerificationRecord) -> None:
     if not record.prompt_message_id:
         return
+    if not hasattr(bot, "delete_message"):
+        record.prompt_message_id = None
+        return
     try:
-        await bot.delete_message(record.chat_id, record.prompt_message_id)
-    except TelegramBadRequest:
+        await asyncio.wait_for(
+            bot.delete_message(record.chat_id, record.prompt_message_id),
+            timeout=_TELEGRAM_OPTIONAL_CALL_TIMEOUT,
+        )
+    except asyncio.CancelledError:
+        raise
+    except (TelegramBadRequest, TelegramForbiddenError):
         pass
+    except Exception as exc:
+        logger.debug(
+            "删除验证提示消息异常 chat_id=%s msg_id=%s error=%r",
+            record.chat_id,
+            record.prompt_message_id,
+            exc,
+        )
     record.prompt_message_id = None
 
 

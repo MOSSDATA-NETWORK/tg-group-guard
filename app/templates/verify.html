@@ -5,9 +5,6 @@
     <meta http-equiv="X-UA-Compatible" content="IE=edge" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Telegram 加群验证</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+SC:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" />
     <style>
 :root{
   color-scheme: light dark;
@@ -17,8 +14,8 @@
   --accent:#0e5c4f; --accent-soft:#e2efeb;
   --pass:#14664f; --warn:#8a5a0b; --danger:#a3291f;
   --pass-bg:#e6f1ec; --warn-bg:#f7efdf; --danger-bg:#f7e9e7;
-  --sans:"IBM Plex Sans SC","IBM Plex Sans",-apple-system,"PingFang SC",sans-serif;
-  --mono:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Segoe UI",sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
   --z-sticky:20; --z-header:30; --z-modal:60; --z-toast:80;
   --r:5px; --r-lg:8px; --tap:44px;
 }
@@ -334,32 +331,51 @@
           verifyBtn.disabled = true;
           updateStatus("验证中，请稍候...");
 
+          const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+          const timeoutId = controller ? setTimeout(() => controller.abort(), 25000) : null;
+
           try {
             const response = await fetch(window.location.pathname, {
               method: "POST",
               headers: { "Accept": "application/json" },
+              signal: controller ? controller.signal : undefined,
             });
 
-            const data = await response.json();
+            let data = {};
+            try {
+              data = await response.json();
+            } catch (_parseErr) {
+              data = {};
+            }
 
             if (data.status === "ok") {
               updateStatus("验证成功：请返回 Telegram 查看机器人的提示。", "ok");
               messageEl.textContent = "验证已完成，感谢配合。";
             } else if (data.status === "expired") {
-              updateStatus("验证失败：链接已过期，请回到 Telegram 重新获取新的验证链接。", "err");
+              updateStatus("验证失败：链接已过期，请回到 Telegram 重新加入群组获取新的验证链接。", "err");
               messageEl.textContent = "链接已过期。";
             } else if (data.status === "already_verified") {
               updateStatus("已完成：该链接已经使用过了。", "ok");
               messageEl.textContent = "链接已完成验证。";
             } else if (data.status === "bot_error") {
-              updateStatus(data.message || "机器人权限不足，请联系管理员处理。", "err");
+              updateStatus(data.message || "机器人暂时无法解除限制，请稍后重试或联系管理员。", "err");
+              verifyBtn.disabled = false;
             } else {
-              updateStatus("验证失败：未知状态，请稍后重试或联系管理员。", "err");
+              updateStatus(data.detail || "验证失败：未知状态，请稍后重试或联系管理员。", "err");
+              verifyBtn.disabled = false;
             }
           } catch (error) {
             console.error(error);
-            updateStatus("验证失败：请求失败，请稍后刷新页面再试。", "err");
+            if (error && error.name === "AbortError") {
+              updateStatus("验证请求超时，请检查网络后重新点击验证。", "err");
+            } else {
+              updateStatus("验证失败：请求失败，请稍后刷新页面再试。", "err");
+            }
             verifyBtn.disabled = false;
+          } finally {
+            if (timeoutId !== null) {
+              clearTimeout(timeoutId);
+            }
           }
         });
       }
