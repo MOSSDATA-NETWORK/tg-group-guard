@@ -717,7 +717,7 @@
           turnstileWidgetId = window.turnstile.render("#turnstile-box", {
             sitekey: cfg.turnstile_site_key,
             action: cfg.turnstile_action || "tg_verify",
-            cdata: cfg.turnstile_cdata || "",
+            cData: cfg.turnstile_cdata || "",
             theme: "auto",
             callback: function (token) {
               turnstileToken = token || "";

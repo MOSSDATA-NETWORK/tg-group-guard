@@ -607,7 +607,9 @@ async def verify_turnstile_response(
     cdata = payload.get("cdata")
     if expected_cdata and cdata != expected_cdata:
         logger.warning(
-            "Turnstile cdata 不匹配(疑似跨 token 复用) remote_ip=%s",
+            "Turnstile cdata 不匹配(疑似跨 token 复用) expected=%s got=%r remote_ip=%s",
+            expected_cdata,
+            cdata,
             remote_ip,
         )
         return False, "人机验证令牌与当前验证链接不匹配，请刷新页面后重试。"

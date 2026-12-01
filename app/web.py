@@ -1003,14 +1003,11 @@ def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI
         if record is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="验证链接无效")
 
+        challenges: VerifyChallengeManager = app.state.verify_challenges
+        max_attempts = max(1, int(getattr(settings, "verify_max_attempts", 5)))
         now = datetime.now(tz=UTC)
         if record.status == "verified":
             return JSONResponse({"status": "already_verified"})
-        if record.status != "pending" or record.expire_at <= now:
-            return JSONResponse({"status": "expired"})
-
-        challenges: VerifyChallengeManager = app.state.verify_challenges
-        max_attempts = max(1, int(getattr(settings, "verify_max_attempts", 5)))
         if challenges.is_locked(token, max_attempts):
             return JSONResponse(
                 {
@@ -1019,6 +1016,8 @@ def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI
                 },
                 status_code=status.HTTP_403_FORBIDDEN,
             )
+        if record.status != "pending" or record.expire_at <= now:
+            return JSONResponse({"status": "expired"})
 
         captcha_mode = resolve_captcha_mode(settings)
         if captcha_mode != "builtin":
@@ -1049,9 +1048,19 @@ def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI
         if record is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="验证链接无效")
 
+        challenges: VerifyChallengeManager = app.state.verify_challenges
+        max_attempts = max(1, int(getattr(settings, "verify_max_attempts", 5)))
         now = datetime.now(tz=UTC)
         if record.status == "verified":
             return JSONResponse({"status": "already_verified"})
+        if challenges.is_locked(token, max_attempts):
+            return JSONResponse(
+                {
+                    "status": "too_many_attempts",
+                    "message": "验证失败次数过多，该链接已锁定，请回到 Telegram 重新加入群组获取新链接。",
+                },
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
         if record.status != "pending":
             return JSONResponse({"status": "expired"})
 
@@ -1066,13 +1075,47 @@ def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI
             payload = {}
 
         client_ip = _client_ip(request, settings)
-        challenges: VerifyChallengeManager = app.state.verify_challenges
         ip_guard: VerifyIpGuard = app.state.verify_ip_guard
         redis_client = getattr(app.state, "redis_client", None)
         redis_prefix = getattr(settings, "redis_score_prefix", "")
-        max_attempts = max(1, int(getattr(settings, "verify_max_attempts", 5)))
         ip_max_passes = max(0, int(getattr(settings, "verify_ip_max_passes", 3)))
         ip_pass_window = max(60, int(getattr(settings, "verify_ip_pass_window_seconds", 600)))
+
+        async def _lock_token_in_db(rec: VerificationRecord) -> JSONResponse:
+            """达到最大试错上限后，立即将 DB 记录置为 failed 并删旧提示，
+            确保用户退群重进时不会复用被锁死的旧 token，而是直接生成全新链接。"""
+            failed_now = datetime.now(tz=UTC)
+            marked = await store.mark_failed(rec.token, failed_now)
+            if marked:
+                _record_verification_metric(app, "failed")
+                try:
+                    await store.record_verification_event(
+                        chat_id=rec.chat_id,
+                        user_id=rec.user_id,
+                        username=rec.username,
+                        event="failed",
+                        created_at=failed_now,
+                    )
+                except Exception as exc:  # pragma: no cover - 日志失败不阻断
+                    logger.warning(
+                        "记录验证锁定失败事件异常 chat_id=%s user_id=%s error=%r",
+                        rec.chat_id,
+                        rec.user_id,
+                        exc,
+                        exc_info=True,
+                    )
+                _spawn_web_task(
+                    app,
+                    delete_prompt_message(app.state.bot, rec),
+                    "锁定验证删旧提示",
+                )
+            return JSONResponse(
+                {
+                    "status": "too_many_attempts",
+                    "message": "验证失败次数过多，该链接已锁定，请回到 Telegram 重新加入群组获取新链接。",
+                },
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
 
         # token 级串行化,防止并发请求重复执行 lift_restrictions / announce;
         # 过期处理也在锁内进行(与清理器、admin 回调共用同一把锁),
@@ -1084,6 +1127,8 @@ def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI
                 record2 = await store.get(token)
                 if record2 is None or record2.status == "verified":
                     return JSONResponse({"status": "already_verified"})
+                if challenges.is_locked(token, max_attempts):
+                    return await _lock_token_in_db(record2)
                 if record2.status != "pending":
                     return JSONResponse({"status": "expired"})
                 expired_now = datetime.now(tz=UTC)
@@ -1116,15 +1161,6 @@ def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI
                             "过期验证清理",
                         )
                     return JSONResponse({"status": "expired"})
-
-                if challenges.is_locked(token, max_attempts):
-                    return JSONResponse(
-                        {
-                            "status": "too_many_attempts",
-                            "message": "验证失败次数过多，该链接已锁定，请回到 Telegram 重新加入群组获取新链接。",
-                        },
-                        status_code=status.HTTP_403_FORBIDDEN,
-                    )
 
                 # 单 IP 短期通过账号数配额检查（防机房/代理池批量过审）
                 ip_allowed, ip_pass_count = await ip_guard.check_pass_quota(
@@ -1182,13 +1218,7 @@ def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI
                         if not is_upstream_err:
                             failures = challenges.record_failure(token)
                             if failures >= max_attempts:
-                                return JSONResponse(
-                                    {
-                                        "status": "too_many_attempts",
-                                        "message": "验证失败次数过多，该链接已锁定，请回到 Telegram 重新加入群组获取新链接。",
-                                    },
-                                    status_code=status.HTTP_403_FORBIDDEN,
-                                )
+                                return await _lock_token_in_db(record2)
                             remaining = max(0, max_attempts - failures)
                         else:
                             remaining = max(0, max_attempts - challenges.get_failures(token))
@@ -1225,13 +1255,7 @@ def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI
                             )
                         failures = challenges.record_failure(token)
                         if failures >= max_attempts:
-                            return JSONResponse(
-                                {
-                                    "status": "too_many_attempts",
-                                    "message": "验证失败次数过多，该链接已锁定，请回到 Telegram 重新加入群组获取新链接。",
-                                },
-                                status_code=status.HTTP_403_FORBIDDEN,
-                            )
+                            return await _lock_token_in_db(record2)
                         next_ch = challenges.issue_builtin(
                             token, pow_difficulty=pow_difficulty
                         )
@@ -1355,50 +1379,49 @@ def _build_template_context(
         show_button = False
     else:
         now = datetime.now(tz=UTC)
+        max_attempts = max(1, int(getattr(settings, "verify_max_attempts", 5)))
         if record.status == "verified":
             message = "该链接已验证成功，可返回 Telegram。"
+            show_button = False
+        elif challenges is not None and challenges.is_locked(record.token, max_attempts):
+            message = "验证失败次数过多，该链接已锁定，请回到 Telegram 重新加入群组获取新链接。"
             show_button = False
         elif record.status != "pending" or record.expire_at <= now:
             message = "验证链接已过期，请回到 Telegram 重新加入群组获取。"
             show_button = False
         else:
-            max_attempts = max(1, int(getattr(settings, "verify_max_attempts", 5)))
-            if challenges is not None and challenges.is_locked(record.token, max_attempts):
-                message = "验证失败次数过多，该链接已锁定，请回到 Telegram 重新加入群组获取新链接。"
+            captcha_mode = (
+                resolve_captcha_mode(settings) if settings is not None else "off"
+            )
+            if captcha_mode == "misconfigured":
+                message = "人机验证配置不完整（缺少 Turnstile 密钥），请联系群管理员。"
                 show_button = False
-            else:
-                captcha_mode = (
-                    resolve_captcha_mode(settings) if settings is not None else "off"
+            elif captcha_mode == "turnstile":
+                message = "请先完成下方人机验证，再点击「完成验证」解锁群内发言权限。"
+                show_button = True
+                turnstile_site_key = (
+                    getattr(settings, "turnstile_site_key", None) or ""
+                ).strip()
+                turnstile_cdata = turnstile_cdata_for_token(record.token)
+            elif captcha_mode == "builtin":
+                message = "请输入下方图片中的 4 位字符，完成后点击「完成验证」。"
+                show_button = True
+                pow_difficulty = max(
+                    0, int(getattr(settings, "verify_builtin_pow_difficulty", 14))
                 )
-                if captcha_mode == "misconfigured":
-                    message = "人机验证配置不完整（缺少 Turnstile 密钥），请联系群管理员。"
-                    show_button = False
-                elif captcha_mode == "turnstile":
-                    message = "请先完成下方人机验证，再点击「完成验证」解锁群内发言权限。"
-                    show_button = True
-                    turnstile_site_key = (
-                        getattr(settings, "turnstile_site_key", None) or ""
-                    ).strip()
-                    turnstile_cdata = turnstile_cdata_for_token(record.token)
-                elif captcha_mode == "builtin":
-                    message = "请输入下方图片中的 4 位字符，完成后点击「完成验证」。"
-                    show_button = True
-                    pow_difficulty = max(
-                        0, int(getattr(settings, "verify_builtin_pow_difficulty", 14))
+                min_submit = max(
+                    0.0, float(getattr(settings, "verify_min_submit_seconds", 1.5))
+                )
+                if challenges is not None:
+                    ch = challenges.issue_builtin(
+                        record.token, pow_difficulty=pow_difficulty
                     )
-                    min_submit = max(
-                        0.0, float(getattr(settings, "verify_min_submit_seconds", 1.5))
+                    builtin_challenge = public_challenge_payload(
+                        ch, min_submit_seconds=min_submit
                     )
-                    if challenges is not None:
-                        ch = challenges.issue_builtin(
-                            record.token, pow_difficulty=pow_difficulty
-                        )
-                        builtin_challenge = public_challenge_payload(
-                            ch, min_submit_seconds=min_submit
-                        )
-                else:
-                    message = "请点击下方按钮完成验证。\n"
-                    show_button = True
+            else:
+                message = "请点击下方按钮完成验证。\n"
+                show_button = True
 
     return {
         "request": request,

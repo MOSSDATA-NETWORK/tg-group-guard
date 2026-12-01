@@ -3,6 +3,17 @@
 本文件记录各版本的主要变更，发布 GitHub Release 时请把对应版本的中文说明复制到 Release 正文，
 管理后台「系统设置 → 版本更新」会直接展示 Release 正文作为更新日志。
 
+## v1.0.12
+
+- 修复：修正前端 [verify.html](app/templates/verify.html) 调用 Cloudflare `turnstile.render()` 时
+  将 `cData` 误写为小写 `cdata` 的问题，解决开启 Turnstile 后后端 `siteverify` 收到空 `cdata`
+  导致持续提示「人机验证令牌与当前验证链接不匹配」的故障，并补充告警日志中的 `expected`/`got`
+  摘要便于排查。
+- 修复：单个验证链接试错次数达到上限锁定时，立即将数据库对应记录标记为 `failed` 并异步删除群内旧验证
+  按钮消息；访问旧链接仍清晰提示「已锁定」，但用户退群重新入群时（含 30 秒内秒重进）不再复用已锁死的
+  旧 `token`，而是立即销毁旧记录并签发全新的未锁定验证链接。
+- 测试：新增 Turnstile `cData` 模板参数防回归断言及「验证链接锁定后退群重进签发新 token」端到端回归测试。
+
 ## v1.0.11
 
 - 新增：Web 入群验证接入人机校验（默认 `VERIFY_CAPTCHA_MODE=auto`）。配置 Cloudflare Turnstile

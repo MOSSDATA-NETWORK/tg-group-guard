@@ -1973,6 +1973,7 @@ def test_templates_no_blocking_google_fonts():
     verify_html = (templates_dir / "verify.html").read_text(encoding="utf-8")
     assert "AbortController" in verify_html, "verify.html 缺少客户端请求超时控制"
     assert "AbortError" in verify_html, "verify.html 缺少超时错误提示分支"
+    assert "cData: cfg.turnstile_cdata" in verify_html, "turnstile.render 必须使用驼峰参数名 cData（不能写小写 cdata）"
     print("PASS: 全部模板已移除 Google Fonts 阻塞外链,验证页含超时与重试处理")
 
 
@@ -2807,6 +2808,104 @@ def test_verify_guard_runtime_settings_hot_reload_and_masking():
     print("PASS: 验证防机刷配置脱敏与管理后台热更新切换正常")
 
 
+async def test_locked_token_rejoin_issues_fresh_token():
+    """验证失败超限锁定后 DB 立即置为 failed，退群重进必须生成全新未锁定 token 而非复用旧链接。"""
+    from types import SimpleNamespace as _SN
+
+    from app import web
+    from app.bot_components.verification import process_new_member
+    from app.storage import VerificationRecord
+
+    class _RejoinBot:
+        def __init__(self):
+            self.deleted = []
+            self.sent = []
+            self.restricted = []
+
+        async def restrict_chat_member(self, **kwargs):
+            self.restricted.append(kwargs)
+
+        async def delete_message(self, chat_id, message_id):
+            self.deleted.append((chat_id, message_id))
+
+        async def send_message(self, chat_id, text, **kwargs):
+            msg_id = 100 + len(self.sent) + 1
+            self.sent.append((chat_id, text, kwargs))
+            return _SN(message_id=msg_id, chat=_SN(id=chat_id))
+
+    class _Req:
+        def __init__(self, payload=None):
+            self._raw = json.dumps(payload).encode("utf-8") if payload is not None else b"{}"
+            self.client = _SN(host="203.0.113.77")
+            self.headers = {}
+
+        async def body(self):
+            return self._raw
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = VerificationStore(Path(tmp) / "v.sqlite3")
+        await store.connect()
+        settings = _SN(
+            bot_username="dummy_guard_bot",
+            admin_behind_proxy=False,
+            allowed_chat_ids={-100},
+            message_ttl_seconds=None,
+            verification_timeout_seconds=600,
+            verify_captcha_mode="auto",
+            turnstile_site_key=None,
+            turnstile_secret_key=None,
+            verify_builtin_pow_difficulty=0,
+            verify_min_submit_seconds=0.0,
+            verify_max_attempts=2,
+            verify_ip_max_passes=5,
+            verify_ip_pass_window_seconds=600,
+            redis_score_prefix="test",
+        )
+        bot = _RejoinBot()
+        member = _SN(id=8888, username="rejoiner", full_name="Rejoin User", is_bot=False)
+
+        # 1) 首次入群，拿到旧 token
+        await process_new_member(
+            bot=bot, store=store, settings=settings, chat_id=-100, chat_title="Test", member=member
+        )
+        rec1 = await store.get_pending(-100, 8888)
+        assert rec1 is not None and rec1.prompt_message_id == 101
+        old_token = rec1.token
+
+        # 2) 连续 2 次失败触发锁定 -> 403 too_many_attempts，且 DB 置为 failed、旧群提示被删
+        app = web.create_web_app(settings, store, bot)
+        post_ep = next(
+            r.endpoint for r in app.routes
+            if getattr(r, "path", None) == "/verify/{token}" and "POST" in getattr(r, "methods", set())
+        )
+        assert (await post_ep(old_token, _Req({}))).status_code == 400
+        r_lock = await post_ep(old_token, _Req({}))
+        assert r_lock.status_code == 403 and json.loads(r_lock.body)["status"] == "too_many_attempts"
+        if app.state.background_tasks:
+            await asyncio.gather(*list(app.state.background_tasks))
+
+        locked_rec = await store.get(old_token)
+        assert locked_rec is not None and locked_rec.status == "failed"
+        assert await store.get_pending(-100, 8888) is None
+        assert (-100, 101) in bot.deleted
+        # 访问旧链接页面仍清晰展示“已锁定”而非“已过期”
+        ctx_old = web._build_template_context(
+            _SN(), locked_rec, settings=settings, challenges=app.state.verify_challenges
+        )
+        assert ctx_old["show_button"] is False and "已锁定" in ctx_old["message"]
+
+        # 3) 哪怕 1 秒内立刻退群重进，也必须直接签发全新 token（不复用旧 token，不被 30s 抑制窗口吞掉）
+        await process_new_member(
+            bot=bot, store=store, settings=settings, chat_id=-100, chat_title="Test", member=member
+        )
+        rec2 = await store.get_pending(-100, 8888)
+        assert rec2 is not None and rec2.token != old_token, "退群重进必须签发全新 token"
+        assert app.state.verify_challenges.is_locked(rec2.token, 2) is False
+        assert len(bot.sent) == 2
+        await store.close()
+    print("PASS: 锁定后 DB 置 failed + 删旧提示 + 退群重进立即签发全新 token 正常")
+
+
 async def main():
     await test_summarize_metrics_keyerror()
     await test_recent_events_default_30d()
@@ -2869,6 +2968,7 @@ async def main():
     await test_verify_turnstile_mode_and_cdata_binding()
     await test_verify_ip_rate_limit_and_pass_quota()
     test_verify_guard_runtime_settings_hot_reload_and_masking()
+    await test_locked_token_rejoin_issues_fresh_token()
     print("\n全部回归验证通过")
 
 
