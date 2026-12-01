@@ -3,6 +3,25 @@
 本文件记录各版本的主要变更，发布 GitHub Release 时请把对应版本的中文说明复制到 Release 正文，
 管理后台「系统设置 → 版本更新」会直接展示 Release 正文作为更新日志。
 
+## v1.0.11
+
+- 新增：Web 入群验证接入人机校验（默认 `VERIFY_CAPTCHA_MODE=auto`）。配置 Cloudflare Turnstile
+  站点公钥与服务端密钥（`TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY`）后自动启用 Turnstile，
+  并在后端校验 `action` 与绑定当前 `token` 的 `cdata` 防止跨链接复用；未配置 Turnstile 时
+  自动降级为内置零依赖挑战，开箱阻断协议号直接 `POST` 过验证。
+- 新增：内置零依赖验证挑战采用纯矢量 `<path>` SVG 图形验证码（4 位无歧义字符，不含可被正则提取的
+  `<text>` 节点，笔画随机扰动并乱序，支持「换一张」刷新）、轻量 SHA-256 工作量证明（PoW，前端
+  支持 `crypto.subtle` 与纯 HTTP 场景下的纯 JS SHA-256 兜底）、最短提交耗时检测、一次性挑战防重放，
+  以及单链接最大试错次数锁定（`VERIFY_MAX_ATTEMPTS`）。
+- 新增：`/verify/*` 增加按 IP 每分钟请求频控（`VERIFY_RATE_LIMIT_PER_MIN`，默认 20 次/分，
+  超限返回 429）与单 IP 滑动时间窗内允许通过的不同 TG 账号数上限（`VERIFY_IP_MAX_PASSES` /
+  `VERIFY_IP_PASS_WINDOW_SECONDS`，默认 10 分钟内最多 3 个账号，支持 Redis 持久化与内存降级），
+  并为其响应注入 `Cache-Control: no-store` 防止反代缓存旧验证码。
+- 新增：全部 9 项入群验证防机刷与 IP 限流配置均接入管理后台「系统设置 → 入群验证」并支持热生效
+  （填好 Turnstile 密钥保存即刻切换，无需重启），`TURNSTILE_SECRET_KEY` 在配置快照与接口中自动脱敏。
+- 测试：新增 5 组入群验证防机刷与 IP 配额回归测试，覆盖人机模式解析、SVG 无文本校验、PoW 与防重放、
+  试错锁定、Turnstile `cdata` 绑定、IP 频控与单 IP 通过账号上限及后台热更新脱敏。
+
 ## v1.0.10
 
 - 修复：移除验证页与后台页面中同步阻塞渲染的 Google Fonts 外部样式表，改用本地系统字体栈，

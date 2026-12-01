@@ -61,6 +61,15 @@ from .updater import (
     schedule_restart,
     schedule_shutdown,
 )
+from .verify_guard import (
+    TURNSTILE_ACTION,
+    VerifyChallengeManager,
+    VerifyIpGuard,
+    public_challenge_payload,
+    resolve_captcha_mode,
+    turnstile_cdata_for_token,
+    verify_turnstile_response,
+)
 from .version import APP_VERSION
 
 
@@ -138,9 +147,13 @@ def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI
     app.state.admin_user_sessions = {}  # user_id -> deque[token]
     app.state.rate_buckets = {}  # ip -> (window_start_ts, count)
     app.state.background_tasks = set()  # 后台收尾任务强引用集合,防 GC 提前回收
+    app.state.verify_challenges = VerifyChallengeManager()
+    app.state.verify_ip_guard = VerifyIpGuard()
+    app.state.turnstile_verifier = verify_turnstile_response
 
     app.add_middleware(_SecurityHeadersMiddleware)
     app.add_middleware(_AdminRateLimitMiddleware)
+    app.add_middleware(_VerifyRateLimitMiddleware)
 
     # 可选注入的外部状态,启动时由 main.py 设置
     # app.state.redis_client / app.state.metrics / app.state.polling_alive
@@ -976,11 +989,62 @@ def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI
     @app.get("/verify/{token}", response_class=HTMLResponse)
     async def render_verification_page(request: Request, token: str) -> HTMLResponse:
         record = await store.get(token)
-        context = _build_template_context(request, record)
+        context = _build_template_context(
+            request,
+            record,
+            settings=settings,
+            challenges=app.state.verify_challenges,
+        )
         return templates.TemplateResponse(request, "verify.html", context)
 
+    @app.post("/verify/{token}/challenge")
+    async def refresh_verification_challenge(token: str) -> JSONResponse:
+        record = await store.get(token)
+        if record is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="验证链接无效")
+
+        now = datetime.now(tz=UTC)
+        if record.status == "verified":
+            return JSONResponse({"status": "already_verified"})
+        if record.status != "pending" or record.expire_at <= now:
+            return JSONResponse({"status": "expired"})
+
+        challenges: VerifyChallengeManager = app.state.verify_challenges
+        max_attempts = max(1, int(getattr(settings, "verify_max_attempts", 5)))
+        if challenges.is_locked(token, max_attempts):
+            return JSONResponse(
+                {
+                    "status": "too_many_attempts",
+                    "message": "验证失败次数过多，该链接已锁定，请回到 Telegram 重新加入群组获取新链接。",
+                },
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
+
+        captcha_mode = resolve_captcha_mode(settings)
+        if captcha_mode != "builtin":
+            return JSONResponse(
+                {
+                    "status": "mode_mismatch",
+                    "captcha_mode": captcha_mode,
+                    "message": "当前未启用内置图形验证码，请刷新页面。",
+                },
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+
+        pow_difficulty = max(0, int(getattr(settings, "verify_builtin_pow_difficulty", 14)))
+        min_submit = max(0.0, float(getattr(settings, "verify_min_submit_seconds", 1.5)))
+        challenge = challenges.issue_builtin(token, pow_difficulty=pow_difficulty)
+        return JSONResponse(
+            {
+                "status": "ok",
+                "challenge": public_challenge_payload(
+                    challenge, min_submit_seconds=min_submit
+                ),
+            }
+        )
+
     @app.post("/verify/{token}")
-    async def complete_verification(token: str) -> JSONResponse:
+    async def complete_verification(token: str, request: Request) -> JSONResponse:
         record = await store.get(token)
         if record is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="验证链接无效")
@@ -990,6 +1054,25 @@ def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI
             return JSONResponse({"status": "already_verified"})
         if record.status != "pending":
             return JSONResponse({"status": "expired"})
+
+        payload: dict[str, Any] = {}
+        try:
+            raw_body = await request.body()
+            if raw_body:
+                parsed_body = json.loads(raw_body.decode("utf-8"))
+                if isinstance(parsed_body, dict):
+                    payload = parsed_body
+        except Exception:
+            payload = {}
+
+        client_ip = _client_ip(request, settings)
+        challenges: VerifyChallengeManager = app.state.verify_challenges
+        ip_guard: VerifyIpGuard = app.state.verify_ip_guard
+        redis_client = getattr(app.state, "redis_client", None)
+        redis_prefix = getattr(settings, "redis_score_prefix", "")
+        max_attempts = max(1, int(getattr(settings, "verify_max_attempts", 5)))
+        ip_max_passes = max(0, int(getattr(settings, "verify_ip_max_passes", 3)))
+        ip_pass_window = max(60, int(getattr(settings, "verify_ip_pass_window_seconds", 600)))
 
         # token 级串行化,防止并发请求重复执行 lift_restrictions / announce;
         # 过期处理也在锁内进行(与清理器、admin 回调共用同一把锁),
@@ -1006,6 +1089,7 @@ def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI
                 expired_now = datetime.now(tz=UTC)
                 if record2.expire_at <= expired_now:
                     marked = await store.mark_failed(token, expired_now)
+                    challenges.clear_token(token)
                     if marked:
                         _record_verification_metric(app, "expired")
                         try:
@@ -1033,6 +1117,136 @@ def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI
                         )
                     return JSONResponse({"status": "expired"})
 
+                if challenges.is_locked(token, max_attempts):
+                    return JSONResponse(
+                        {
+                            "status": "too_many_attempts",
+                            "message": "验证失败次数过多，该链接已锁定，请回到 Telegram 重新加入群组获取新链接。",
+                        },
+                        status_code=status.HTTP_403_FORBIDDEN,
+                    )
+
+                # 单 IP 短期通过账号数配额检查（防机房/代理池批量过审）
+                ip_allowed, ip_pass_count = await ip_guard.check_pass_quota(
+                    ip=client_ip,
+                    user_id=record2.user_id,
+                    max_passes=ip_max_passes,
+                    window_seconds=ip_pass_window,
+                    redis_client=redis_client,
+                    redis_prefix=redis_prefix,
+                )
+                if not ip_allowed:
+                    logger.warning(
+                        "触发单 IP 短期验证通过上限 ip=%s chat_id=%s user_id=%s count=%s limit=%s window=%ss",
+                        client_ip,
+                        record2.chat_id,
+                        record2.user_id,
+                        ip_pass_count,
+                        ip_max_passes,
+                        ip_pass_window,
+                    )
+                    return JSONResponse(
+                        {
+                            "status": "ip_quota_exceeded",
+                            "message": "当前网络短时间内已完成过多验证，请稍后再试或更换网络。",
+                        },
+                        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                        headers={"Retry-After": str(min(ip_pass_window, 120))},
+                    )
+
+                captcha_mode = resolve_captcha_mode(settings)
+                if captcha_mode == "misconfigured":
+                    logger.error(
+                        "VERIFY_CAPTCHA_MODE=turnstile 但未完整配置 TURNSTILE_SITE_KEY / TURNSTILE_SECRET_KEY"
+                    )
+                    return JSONResponse(
+                        {
+                            "status": "captcha_unavailable",
+                            "message": "人机验证未完成配置，请联系群管理员检查 Turnstile 密钥。",
+                        },
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
+
+                if captcha_mode == "turnstile":
+                    ts_response = str(payload.get("cf_turnstile_response") or "")
+                    ts_secret = (getattr(settings, "turnstile_secret_key", None) or "").strip()
+                    ts_ok, ts_err = await app.state.turnstile_verifier(
+                        secret_key=ts_secret,
+                        response_token=ts_response,
+                        remote_ip=client_ip,
+                        expected_cdata=turnstile_cdata_for_token(token),
+                    )
+                    if not ts_ok:
+                        # 上游服务暂时不可用/连接超时不扣试错次数，避免外部网络抖动误锁正常用户
+                        is_upstream_err = ("暂时不可用" in ts_err) or ("连接超时" in ts_err)
+                        if not is_upstream_err:
+                            failures = challenges.record_failure(token)
+                            if failures >= max_attempts:
+                                return JSONResponse(
+                                    {
+                                        "status": "too_many_attempts",
+                                        "message": "验证失败次数过多，该链接已锁定，请回到 Telegram 重新加入群组获取新链接。",
+                                    },
+                                    status_code=status.HTTP_403_FORBIDDEN,
+                                )
+                            remaining = max(0, max_attempts - failures)
+                        else:
+                            remaining = max(0, max_attempts - challenges.get_failures(token))
+                        return JSONResponse(
+                            {
+                                "status": "captcha_failed",
+                                "message": ts_err or "人机验证未通过，请重试。",
+                                "remaining_attempts": remaining,
+                            },
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                        )
+                elif captcha_mode == "builtin":
+                    min_submit = max(
+                        0.0, float(getattr(settings, "verify_min_submit_seconds", 1.5))
+                    )
+                    pow_difficulty = max(
+                        0, int(getattr(settings, "verify_builtin_pow_difficulty", 14))
+                    )
+                    check = challenges.verify_builtin(
+                        token=token,
+                        challenge_id=str(payload.get("challenge_id") or ""),
+                        answer=str(payload.get("captcha_answer") or ""),
+                        pow_nonce=str(payload.get("pow_nonce") or ""),
+                        min_submit_seconds=min_submit,
+                    )
+                    if not check.ok:
+                        if check.code == "too_fast":
+                            return JSONResponse(
+                                {
+                                    "status": "too_fast",
+                                    "message": check.message,
+                                },
+                                status_code=status.HTTP_400_BAD_REQUEST,
+                            )
+                        failures = challenges.record_failure(token)
+                        if failures >= max_attempts:
+                            return JSONResponse(
+                                {
+                                    "status": "too_many_attempts",
+                                    "message": "验证失败次数过多，该链接已锁定，请回到 Telegram 重新加入群组获取新链接。",
+                                },
+                                status_code=status.HTTP_403_FORBIDDEN,
+                            )
+                        next_ch = challenges.issue_builtin(
+                            token, pow_difficulty=pow_difficulty
+                        )
+                        return JSONResponse(
+                            {
+                                "status": "captcha_failed",
+                                "message": check.message,
+                                "remaining_attempts": max(0, max_attempts - failures),
+                                "next_challenge": public_challenge_payload(
+                                    next_ch, min_submit_seconds=min_submit
+                                ),
+                            },
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                        )
+
                 # 先解禁、后落库:解禁失败时记录保持 pending,用户可重试;
                 # 若先落库再解禁失败,记录停在 verified,用户会被永久禁言且无恢复路径
                 success = await lift_restrictions(app.state.bot, record2)
@@ -1048,21 +1262,44 @@ def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI
                         ),
                         "解禁失败管理通知",
                     )
+                    err_body: dict[str, Any] = {
+                        "status": "bot_error",
+                        "message": "机器人暂时无法解除限制，请稍后重试，或联系管理员。",
+                    }
+                    if captcha_mode == "builtin":
+                        min_submit = max(
+                            0.0, float(getattr(settings, "verify_min_submit_seconds", 1.5))
+                        )
+                        pow_difficulty = max(
+                            0, int(getattr(settings, "verify_builtin_pow_difficulty", 14))
+                        )
+                        next_ch = challenges.issue_builtin(
+                            token, pow_difficulty=pow_difficulty
+                        )
+                        err_body["next_challenge"] = public_challenge_payload(
+                            next_ch, min_submit_seconds=min_submit
+                        )
                     return JSONResponse(
-                        {
-                            "status": "bot_error",
-                            "message": "机器人暂时无法解除限制，请稍后重试，或联系管理员。",
-                        },
+                        err_body,
                         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     )
 
                 updated = await store.mark_verified(token, verified_at=now)
                 if not updated:
                     # 并发请求已在等待锁期间完成落库;此时解禁幂等已成功,无副作用
+                    challenges.clear_token(token)
                     return JSONResponse({"status": "already_verified"})
 
                 record2.status = "verified"
                 record2.verified_at = now
+                challenges.clear_token(token)
+                await ip_guard.record_pass(
+                    ip=client_ip,
+                    user_id=record2.user_id,
+                    window_seconds=ip_pass_window,
+                    redis_client=redis_client,
+                    redis_prefix=redis_prefix,
+                )
 
                 try:
                     await store.record_verification_event(
@@ -1104,7 +1341,15 @@ def create_web_app(settings: Settings, store: VerificationStore, bot) -> FastAPI
 def _build_template_context(
     request: Request,
     record: VerificationRecord | None,
+    *,
+    settings: Any = None,
+    challenges: Optional[VerifyChallengeManager] = None,
 ) -> Dict[str, Any]:
+    captcha_mode = "off"
+    turnstile_site_key = ""
+    turnstile_cdata = ""
+    builtin_challenge: Optional[dict[str, Any]] = None
+
     if record is None:
         message = "验证链接无效或已被使用。"
         show_button = False
@@ -1117,13 +1362,53 @@ def _build_template_context(
             message = "验证链接已过期，请回到 Telegram 重新加入群组获取。"
             show_button = False
         else:
-            message = "请点击下方按钮完成验证。\n"
-            show_button = True
+            max_attempts = max(1, int(getattr(settings, "verify_max_attempts", 5)))
+            if challenges is not None and challenges.is_locked(record.token, max_attempts):
+                message = "验证失败次数过多，该链接已锁定，请回到 Telegram 重新加入群组获取新链接。"
+                show_button = False
+            else:
+                captcha_mode = (
+                    resolve_captcha_mode(settings) if settings is not None else "off"
+                )
+                if captcha_mode == "misconfigured":
+                    message = "人机验证配置不完整（缺少 Turnstile 密钥），请联系群管理员。"
+                    show_button = False
+                elif captcha_mode == "turnstile":
+                    message = "请先完成下方人机验证，再点击「完成验证」解锁群内发言权限。"
+                    show_button = True
+                    turnstile_site_key = (
+                        getattr(settings, "turnstile_site_key", None) or ""
+                    ).strip()
+                    turnstile_cdata = turnstile_cdata_for_token(record.token)
+                elif captcha_mode == "builtin":
+                    message = "请输入下方图片中的 4 位字符，完成后点击「完成验证」。"
+                    show_button = True
+                    pow_difficulty = max(
+                        0, int(getattr(settings, "verify_builtin_pow_difficulty", 14))
+                    )
+                    min_submit = max(
+                        0.0, float(getattr(settings, "verify_min_submit_seconds", 1.5))
+                    )
+                    if challenges is not None:
+                        ch = challenges.issue_builtin(
+                            record.token, pow_difficulty=pow_difficulty
+                        )
+                        builtin_challenge = public_challenge_payload(
+                            ch, min_submit_seconds=min_submit
+                        )
+                else:
+                    message = "请点击下方按钮完成验证。\n"
+                    show_button = True
 
     return {
         "request": request,
         "message": message,
         "show_button": show_button,
+        "captcha_mode": captcha_mode,
+        "turnstile_site_key": turnstile_site_key,
+        "turnstile_action": TURNSTILE_ACTION,
+        "turnstile_cdata": turnstile_cdata,
+        "builtin_challenge": builtin_challenge,
     }
 
 
@@ -1253,8 +1538,8 @@ class _SecurityHeadersMiddleware(BaseHTTPMiddleware):
             "Permissions-Policy",
             "camera=(), microphone=(), geolocation=()",
         )
-        # /admin 接口不允许缓存,避免敏感数据落缓存
-        if request.url.path.startswith("/admin"):
+        # /admin 与 /verify 接口不允许缓存,避免敏感数据或一次性验证码挑战落缓存
+        if request.url.path.startswith("/admin") or request.url.path.startswith("/verify"):
             response.headers["Cache-Control"] = "no-store"
             response.headers["Pragma"] = "no-cache"
         # 只有当请求确实是 HTTPS 时才发 HSTS,避免开发环境被锁
@@ -1296,6 +1581,52 @@ class _AdminRateLimitMiddleware(BaseHTTPMiddleware):
             logger.warning("admin 限流命中 ip=%s path=%s count=%s", ip, request.url.path, count)
             return JSONResponse(
                 {"detail": "请求过于频繁，请稍后再试"},
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                headers={"Retry-After": "30"},
+            )
+        return await call_next(request)
+
+
+class _VerifyRateLimitMiddleware(BaseHTTPMiddleware):
+    """对 /verify/* 做按 IP 每分钟频控，防止机房/代理池批量刷验证接口。"""
+
+    async def dispatch(self, request, call_next):
+        if not request.url.path.startswith("/verify/"):
+            return await call_next(request)
+        settings: Settings = request.app.state.settings
+        limit = int(getattr(settings, "verify_rate_limit_per_min", 20))
+        if limit <= 0:
+            return await call_next(request)
+
+        ip = _client_ip(request, settings)
+        ip_guard: VerifyIpGuard = request.app.state.verify_ip_guard
+        allowed, count = ip_guard.check_request_rate(ip, limit)
+        if not allowed:
+            logger.warning(
+                "verify 限流命中 ip=%s path=%s count=%s limit=%s",
+                ip,
+                request.url.path,
+                count,
+                limit,
+            )
+            accept = (request.headers.get("accept") or "").lower()
+            if request.method != "GET" or "application/json" in accept:
+                return JSONResponse(
+                    {
+                        "status": "rate_limited",
+                        "detail": "请求过于频繁，请稍后再试。",
+                        "message": "请求过于频繁，请稍后再试。",
+                    },
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    headers={"Retry-After": "30"},
+                )
+            return HTMLResponse(
+                "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='UTF-8'/>"
+                "<meta name='viewport' content='width=device-width,initial-scale=1'/>"
+                "<title>请求过于频繁</title></head>"
+                "<body style='font-family:sans-serif;padding:40px 20px;text-align:center'>"
+                "<h2>请求过于频繁</h2><p>当前网络访问验证页面过于频繁，请 30 秒后重试。</p>"
+                "</body></html>",
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 headers={"Retry-After": "30"},
             )

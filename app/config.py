@@ -91,6 +91,16 @@ class Settings:
     keyword_deletion_rules_file: Optional[Path]
     update_check_enabled: bool
     update_check_interval_seconds: int
+    # Web 入群验证人机校验与 IP 防批量
+    verify_captcha_mode: str = "auto"
+    turnstile_site_key: Optional[str] = None
+    turnstile_secret_key: Optional[str] = None
+    verify_builtin_pow_difficulty: int = 14
+    verify_min_submit_seconds: float = 1.5
+    verify_max_attempts: int = 5
+    verify_rate_limit_per_min: int = 20
+    verify_ip_max_passes: int = 3
+    verify_ip_pass_window_seconds: int = 600
 
 
 def _mask_secret(value: Optional[str]) -> str:
@@ -113,6 +123,17 @@ def describe_effective_config(settings: "Settings") -> dict:
         "database_path": str(settings.database_path),
         "verification_timeout_seconds": settings.verification_timeout_seconds,
         "cleanup_interval_seconds": settings.cleanup_interval_seconds,
+        "verify_guard": {
+            "captcha_mode": settings.verify_captcha_mode,
+            "turnstile_site_key": settings.turnstile_site_key or "<unset>",
+            "turnstile_secret_key": _mask_secret(settings.turnstile_secret_key),
+            "builtin_pow_difficulty": settings.verify_builtin_pow_difficulty,
+            "min_submit_seconds": settings.verify_min_submit_seconds,
+            "max_attempts": settings.verify_max_attempts,
+            "rate_limit_per_min": settings.verify_rate_limit_per_min,
+            "ip_max_passes": settings.verify_ip_max_passes,
+            "ip_pass_window_seconds": settings.verify_ip_pass_window_seconds,
+        },
         "allowed_chat_ids": sorted(settings.allowed_chat_ids),
         "message_ttl_seconds": settings.message_ttl_seconds,
         "ai_enabled": settings.ai_enabled,
@@ -325,6 +346,25 @@ def load_settings() -> Settings:
     update_check_interval_seconds = max(
         int(_read_env("UPDATE_CHECK_INTERVAL_SECONDS", "21600")), 300
     )
+    verify_captcha_mode = _read_env("VERIFY_CAPTCHA_MODE", "auto").strip().lower() or "auto"
+    if verify_captcha_mode not in {"auto", "turnstile", "builtin", "off"}:
+        raise RuntimeError(
+            "VERIFY_CAPTCHA_MODE 仅支持 'auto' / 'turnstile' / 'builtin' / 'off'"
+        )
+    turnstile_site_key = _read_env("TURNSTILE_SITE_KEY", "").strip() or None
+    turnstile_secret_key = _read_env("TURNSTILE_SECRET_KEY", "").strip() or None
+    verify_builtin_pow_difficulty = max(
+        0, min(int(_read_env("VERIFY_BUILTIN_POW_DIFFICULTY", "14")), 22)
+    )
+    verify_min_submit_seconds = max(
+        0.0, min(float(_read_env("VERIFY_MIN_SUBMIT_SECONDS", "1.5")), 30.0)
+    )
+    verify_max_attempts = max(1, min(int(_read_env("VERIFY_MAX_ATTEMPTS", "5")), 20))
+    verify_rate_limit_per_min = max(0, int(_read_env("VERIFY_RATE_LIMIT_PER_MIN", "20")))
+    verify_ip_max_passes = max(0, int(_read_env("VERIFY_IP_MAX_PASSES", "3")))
+    verify_ip_pass_window_seconds = max(
+        60, int(_read_env("VERIFY_IP_PASS_WINDOW_SECONDS", "600"))
+    )
 
     database_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -410,4 +450,13 @@ def load_settings() -> Settings:
         keyword_deletion_rules_file=keyword_deletion_rules_file,
         update_check_enabled=update_check_enabled,
         update_check_interval_seconds=update_check_interval_seconds,
+        verify_captcha_mode=verify_captcha_mode,
+        turnstile_site_key=turnstile_site_key,
+        turnstile_secret_key=turnstile_secret_key,
+        verify_builtin_pow_difficulty=verify_builtin_pow_difficulty,
+        verify_min_submit_seconds=verify_min_submit_seconds,
+        verify_max_attempts=verify_max_attempts,
+        verify_rate_limit_per_min=verify_rate_limit_per_min,
+        verify_ip_max_passes=verify_ip_max_passes,
+        verify_ip_pass_window_seconds=verify_ip_pass_window_seconds,
     )

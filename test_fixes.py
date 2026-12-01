@@ -2027,7 +2027,18 @@ async def test_verify_web_post_async_notifications_and_status():
             admin_behind_proxy=False,
             allowed_chat_ids={-100},
             message_ttl_seconds=None,
+            verify_captcha_mode="off",
+            verify_ip_max_passes=0,
         )
+
+        class _FakeVerifyRequest:
+            def __init__(self, payload=None, host="127.0.0.1"):
+                self._raw = json.dumps(payload).encode("utf-8") if payload is not None else b""
+                self.client = _SN(host=host)
+                self.headers = {}
+
+            async def body(self):
+                return self._raw
 
         # ② 正常验证:删提示+查昵称+发公告耗时 1.5s,但 POST 应在 0.3s 内返回 ok,后台照常完成
         bot = _SlowPostBot()
@@ -2051,7 +2062,7 @@ async def test_verify_web_post_async_notifications_and_status():
             )
         )
         t1 = _time.monotonic()
-        resp = await post_endpoint("tok_fast")
+        resp = await post_endpoint("tok_fast", _FakeVerifyRequest())
         elapsed = _time.monotonic() - t1
         assert resp.status_code == 200 and json.loads(resp.body)["status"] == "ok"
         assert elapsed < 0.3, f"POST /verify 不应等待后台通知,实际耗时 {elapsed:.2f}s"
@@ -2083,7 +2094,7 @@ async def test_verify_web_post_async_notifications_and_status():
             )
         )
         t2 = _time.monotonic()
-        resp_fail = await post_fail("tok_retry")
+        resp_fail = await post_fail("tok_retry", _FakeVerifyRequest())
         elapsed_fail = _time.monotonic() - t2
         assert resp_fail.status_code == 500 and json.loads(resp_fail.body)["status"] == "bot_error"
         assert elapsed_fail < 0.3, f"解禁失败不应阻塞在管理通知,实际耗时 {elapsed_fail:.2f}s"
@@ -2105,7 +2116,7 @@ async def test_verify_web_post_async_notifications_and_status():
             prompt_message_id=None,
         )
         await store.create(failed_rec)
-        resp_failed = await post_endpoint("tok_failed")
+        resp_failed = await post_endpoint("tok_failed", _FakeVerifyRequest())
         assert json.loads(resp_failed.body)["status"] == "expired"
         ctx = web._build_template_context(_SN(), failed_rec)
         assert ctx["show_button"] is False and "已过期" in ctx["message"]
@@ -2353,6 +2364,449 @@ async def test_cleanup_scheduler_resilient_to_exceptions():
     print("PASS: 过期清理调度器异常隔离与周期自愈正常")
 
 
+def test_verify_captcha_mode_resolution_and_svg_no_text():
+    """验证人机模式解析（auto/turnstile/builtin/off）以及内置 SVG 验证码不含 <text>。"""
+    from types import SimpleNamespace as _SN
+
+    from app.verify_guard import render_captcha_svg, resolve_captcha_mode
+
+    assert resolve_captcha_mode(_SN(verify_captcha_mode="auto", turnstile_site_key=None, turnstile_secret_key=None)) == "builtin"
+    assert resolve_captcha_mode(_SN(verify_captcha_mode="auto", turnstile_site_key="pk", turnstile_secret_key=None)) == "builtin"
+    assert resolve_captcha_mode(_SN(verify_captcha_mode="auto", turnstile_site_key="pk", turnstile_secret_key="sk")) == "turnstile"
+    assert resolve_captcha_mode(_SN(verify_captcha_mode="turnstile", turnstile_site_key=None, turnstile_secret_key=None)) == "misconfigured"
+    assert resolve_captcha_mode(_SN(verify_captcha_mode="turnstile", turnstile_site_key="pk", turnstile_secret_key="sk")) == "turnstile"
+    assert resolve_captcha_mode(_SN(verify_captcha_mode="builtin", turnstile_site_key="pk", turnstile_secret_key="sk")) == "builtin"
+    assert resolve_captcha_mode(_SN(verify_captcha_mode="off", turnstile_site_key="pk", turnstile_secret_key="sk")) == "off"
+
+    svg = render_captcha_svg("A7K9")
+    assert svg.startswith("<svg ") and "</svg>" in svg
+    assert "<text" not in svg.lower(), "SVG 验证码不得包含可被正则直接提取的 <text> 节点"
+    assert "<path " in svg
+    print("PASS: 入群验证人机模式解析与纯路径 SVG 验证码正确")
+
+
+async def test_verify_builtin_captcha_pow_replay_and_lockout():
+    """内置验证码：空 POST 拒绝、最短耗时拦截、PoW 校验、防重放、试错上限锁定与正常通过。"""
+    from types import SimpleNamespace as _SN
+
+    from app import web
+    from app.storage import VerificationRecord
+    from app.verify_guard import VerifyChallengeManager, verify_pow_solution
+
+    def _solve_pow(cid: str, salt: str, diff: int) -> str:
+        n = 0
+        while True:
+            if verify_pow_solution(cid, salt, str(n), diff):
+                return str(n)
+            n += 1
+
+    class _MockBot:
+        def __init__(self):
+            self.restricted = []
+
+        async def restrict_chat_member(self, **kwargs):
+            self.restricted.append(kwargs)
+
+        async def delete_message(self, chat_id, message_id):
+            pass
+
+        async def get_chat_member(self, chat_id, user_id):
+            return _SN(user=_SN(full_name="Human", username="human"))
+
+        async def send_message(self, chat_id, text, **kwargs):
+            return _SN(message_id=1, chat=_SN(id=chat_id))
+
+    class _Req:
+        def __init__(self, payload=None, host="203.0.113.10"):
+            self._raw = json.dumps(payload).encode("utf-8") if payload is not None else b""
+            self.client = _SN(host=host)
+            self.headers = {}
+
+        async def body(self):
+            return self._raw
+
+    now_mono = [1000.0]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = VerificationStore(Path(tmp) / "v.sqlite3")
+        await store.connect()
+        now = datetime.now(tz=timezone.utc)
+        settings = _SN(
+            admin_behind_proxy=False,
+            allowed_chat_ids={-100},
+            message_ttl_seconds=None,
+            verify_captcha_mode="auto",
+            turnstile_site_key=None,
+            turnstile_secret_key=None,
+            verify_builtin_pow_difficulty=8,
+            verify_min_submit_seconds=1.5,
+            verify_max_attempts=3,
+            verify_ip_max_passes=5,
+            verify_ip_pass_window_seconds=600,
+            redis_score_prefix="test",
+        )
+        bot = _MockBot()
+        app = web.create_web_app(settings, store, bot)
+        app.state.verify_challenges = VerifyChallengeManager(clock=lambda: now_mono[0])
+        post_ep = next(
+            r.endpoint for r in app.routes
+            if getattr(r, "path", None) == "/verify/{token}" and "POST" in getattr(r, "methods", set())
+        )
+
+        # 1) 测试空 POST、过快提交、错 PoW、防重放与锁定
+        await store.create(
+            VerificationRecord(
+                token="tok_bot_attack",
+                chat_id=-100,
+                user_id=101,
+                username="bot1",
+                status="pending",
+                created_at=now,
+                expire_at=now + timedelta(seconds=600),
+                verified_at=None,
+                prompt_message_id=None,
+            )
+        )
+        # 空 POST 必须被拒（计 1 次失败）
+        r_empty = await post_ep("tok_bot_attack", _Req())
+        assert r_empty.status_code == 400 and json.loads(r_empty.body)["status"] == "captcha_failed"
+
+        # 签发挑战，0.2 秒就提交 -> too_fast（不扣次数，不销毁挑战）
+        ch = app.state.verify_challenges.issue_builtin("tok_bot_attack", pow_difficulty=8)
+        good_nonce = _solve_pow(ch.challenge_id, ch.pow_salt, ch.pow_difficulty)
+        now_mono[0] += 0.2
+        r_fast = await post_ep(
+            "tok_bot_attack",
+            _Req({"challenge_id": ch.challenge_id, "captcha_answer": ch.answer, "pow_nonce": good_nonce}),
+        )
+        assert r_fast.status_code == 400 and json.loads(r_fast.body)["status"] == "too_fast"
+
+        # 超过最短耗时但 PoW 错误 -> 失败（计第 2 次）且立即销毁旧 challenge
+        now_mono[0] += 2.0
+        r_bad_pow = await post_ep(
+            "tok_bot_attack",
+            _Req({"challenge_id": ch.challenge_id, "captcha_answer": ch.answer, "pow_nonce": "bad"}),
+        )
+        assert r_bad_pow.status_code == 400
+        body_bad_pow = json.loads(r_bad_pow.body)
+        assert body_bad_pow["status"] == "captcha_failed" and "next_challenge" in body_bad_pow
+
+        # 拿刚才被销毁的旧 challenge 重放（即便答案和 PoW 都对）-> 失败并触达第 3 次上限锁定
+        r_replay = await post_ep(
+            "tok_bot_attack",
+            _Req({"challenge_id": ch.challenge_id, "captcha_answer": ch.answer, "pow_nonce": good_nonce}),
+        )
+        assert r_replay.status_code == 403 and json.loads(r_replay.body)["status"] == "too_many_attempts"
+        assert bot.restricted == []
+
+        # 2) 正常真人流程：大小写不敏感 + 合法 PoW + 超过最短耗时 -> 放行
+        await store.create(
+            VerificationRecord(
+                token="tok_human_ok",
+                chat_id=-100,
+                user_id=102,
+                username="human",
+                status="pending",
+                created_at=now,
+                expire_at=now + timedelta(seconds=600),
+                verified_at=None,
+                prompt_message_id=None,
+            )
+        )
+        ch2 = app.state.verify_challenges.issue_builtin("tok_human_ok", pow_difficulty=8)
+        nonce2 = _solve_pow(ch2.challenge_id, ch2.pow_salt, ch2.pow_difficulty)
+        now_mono[0] += 2.5
+        r_ok = await post_ep(
+            "tok_human_ok",
+            _Req({"challenge_id": ch2.challenge_id, "captcha_answer": ch2.answer.lower(), "pow_nonce": nonce2}),
+        )
+        assert r_ok.status_code == 200 and json.loads(r_ok.body)["status"] == "ok"
+        assert len(bot.restricted) == 1 and bot.restricted[0]["user_id"] == 102
+        if app.state.background_tasks:
+            await asyncio.gather(*list(app.state.background_tasks))
+        await store.close()
+    print("PASS: 内置图形验证码 + PoW + 最短耗时 + 防重放 + 试错锁定全部通过")
+
+
+async def test_verify_turnstile_mode_and_cdata_binding():
+    """Turnstile 模式：缺 key 拒绝放行、mock siteverify 核验 cdata 与 remote_ip 并放行。"""
+    from types import SimpleNamespace as _SN
+
+    from app import web
+    from app.storage import VerificationRecord
+    from app.verify_guard import turnstile_cdata_for_token
+
+    class _MockBot:
+        def __init__(self):
+            self.restricted = []
+
+        async def restrict_chat_member(self, **kwargs):
+            self.restricted.append(kwargs)
+
+        async def delete_message(self, chat_id, message_id):
+            pass
+
+        async def get_chat_member(self, chat_id, user_id):
+            return _SN(user=_SN(full_name="TSUser", username="tsuser"))
+
+        async def send_message(self, chat_id, text, **kwargs):
+            return _SN(message_id=1, chat=_SN(id=chat_id))
+
+    class _Req:
+        def __init__(self, payload=None, host="198.51.100.7"):
+            self._raw = json.dumps(payload).encode("utf-8") if payload is not None else b""
+            self.client = _SN(host=host)
+            self.headers = {}
+
+        async def body(self):
+            return self._raw
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = VerificationStore(Path(tmp) / "v.sqlite3")
+        await store.connect()
+        now = datetime.now(tz=timezone.utc)
+
+        # ① 强制 turnstile 但未配密钥 -> 503 captcha_unavailable，绝不裸奔
+        bad_settings = _SN(
+            admin_behind_proxy=False,
+            allowed_chat_ids={-100},
+            message_ttl_seconds=None,
+            verify_captcha_mode="turnstile",
+            turnstile_site_key=None,
+            turnstile_secret_key=None,
+            verify_max_attempts=5,
+            verify_ip_max_passes=5,
+            verify_ip_pass_window_seconds=600,
+            redis_score_prefix="test",
+        )
+        bot = _MockBot()
+        app_bad = web.create_web_app(bad_settings, store, bot)
+        post_bad = next(
+            r.endpoint for r in app_bad.routes
+            if getattr(r, "path", None) == "/verify/{token}" and "POST" in getattr(r, "methods", set())
+        )
+        await store.create(
+            VerificationRecord(
+                token="tok_ts_misconf",
+                chat_id=-100,
+                user_id=201,
+                username="u1",
+                status="pending",
+                created_at=now,
+                expire_at=now + timedelta(seconds=600),
+                verified_at=None,
+                prompt_message_id=None,
+            )
+        )
+        r_mis = await post_bad("tok_ts_misconf", _Req({"cf_turnstile_response": "any"}))
+        assert r_mis.status_code == 503 and json.loads(r_mis.body)["status"] == "captcha_unavailable"
+
+        # ② auto 模式配齐 Turnstile 密钥 -> 走 Turnstile，核验 cdata / secret / remote_ip
+        ts_settings = _SN(
+            admin_behind_proxy=False,
+            allowed_chat_ids={-100},
+            message_ttl_seconds=None,
+            verify_captcha_mode="auto",
+            turnstile_site_key="site_key_demo",
+            turnstile_secret_key="secret_key_demo",
+            verify_max_attempts=5,
+            verify_ip_max_passes=5,
+            verify_ip_pass_window_seconds=600,
+            redis_score_prefix="test",
+        )
+        app_ts = web.create_web_app(ts_settings, store, bot)
+        seen_calls = []
+
+        async def _fake_verifier(*, secret_key, response_token, remote_ip, expected_cdata):
+            seen_calls.append((secret_key, response_token, remote_ip, expected_cdata))
+            if response_token == "valid-cf-token":
+                return True, ""
+            return False, "人机验证未通过"
+
+        app_ts.state.turnstile_verifier = _fake_verifier
+        post_ts = next(
+            r.endpoint for r in app_ts.routes
+            if getattr(r, "path", None) == "/verify/{token}" and "POST" in getattr(r, "methods", set())
+        )
+        await store.create(
+            VerificationRecord(
+                token="tok_ts_ok",
+                chat_id=-100,
+                user_id=202,
+                username="tsuser",
+                status="pending",
+                created_at=now,
+                expire_at=now + timedelta(seconds=600),
+                verified_at=None,
+                prompt_message_id=None,
+            )
+        )
+        r_fail = await post_ts("tok_ts_ok", _Req({"cf_turnstile_response": "bad"}))
+        assert r_fail.status_code == 400 and json.loads(r_fail.body)["status"] == "captcha_failed"
+
+        r_ok = await post_ts("tok_ts_ok", _Req({"cf_turnstile_response": "valid-cf-token"}))
+        assert r_ok.status_code == 200 and json.loads(r_ok.body)["status"] == "ok"
+        assert seen_calls[-1] == (
+            "secret_key_demo",
+            "valid-cf-token",
+            "198.51.100.7",
+            turnstile_cdata_for_token("tok_ts_ok"),
+        )
+        assert len(bot.restricted) == 1 and bot.restricted[0]["user_id"] == 202
+        if app_ts.state.background_tasks:
+            await asyncio.gather(*list(app_ts.state.background_tasks))
+        await store.close()
+    print("PASS: Cloudflare Turnstile 模式校验、cdata 绑定与缺密钥拦截通过")
+
+
+async def test_verify_ip_rate_limit_and_pass_quota():
+    """测试 /verify 接口按 IP 频控与单 IP 短期通过账号数上限。"""
+    from types import SimpleNamespace as _SN
+
+    from app import web
+    from app.storage import VerificationRecord
+    from app.verify_guard import VerifyIpGuard
+
+    # ① IP 请求频控单元测试
+    now_wall = [1_700_000_000.0]
+    guard = VerifyIpGuard(wall_clock=lambda: now_wall[0])
+    for i in range(3):
+        allowed, cnt = guard.check_request_rate("198.51.100.1", limit_per_min=3)
+        assert allowed is True and cnt == i + 1
+    allowed4, cnt4 = guard.check_request_rate("198.51.100.1", limit_per_min=3)
+    assert allowed4 is False and cnt4 == 4
+    # 换 IP 不受影响
+    assert guard.check_request_rate("198.51.100.2", limit_per_min=3)[0] is True
+    # 下一分钟窗口重置
+    now_wall[0] += 61.0
+    assert guard.check_request_rate("198.51.100.1", limit_per_min=3)[0] is True
+
+    # ② 单 IP 短期通过不同账号上限端到端测试（含解禁失败不扣配额）
+    class _ToggleBot:
+        def __init__(self):
+            self.fail = False
+            self.passed_users = []
+
+        async def restrict_chat_member(self, **kwargs):
+            if self.fail:
+                raise RuntimeError("tg fail")
+            self.passed_users.append(kwargs["user_id"])
+
+        async def delete_message(self, chat_id, message_id):
+            pass
+
+        async def get_chat_member(self, chat_id, user_id):
+            return _SN(user=_SN(full_name=f"U{user_id}", username=f"u{user_id}"))
+
+        async def send_message(self, chat_id, text, **kwargs):
+            return _SN(message_id=1, chat=_SN(id=chat_id))
+
+    class _Req:
+        def __init__(self, host):
+            self.client = _SN(host=host)
+            self.headers = {}
+
+        async def body(self):
+            return b"{}"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = VerificationStore(Path(tmp) / "v.sqlite3")
+        await store.connect()
+        now = datetime.now(tz=timezone.utc)
+        settings = _SN(
+            admin_behind_proxy=False,
+            allowed_chat_ids={-100},
+            message_ttl_seconds=None,
+            verify_captcha_mode="off",
+            verify_max_attempts=5,
+            verify_rate_limit_per_min=20,
+            verify_ip_max_passes=2,
+            verify_ip_pass_window_seconds=600,
+            redis_score_prefix="test",
+        )
+        bot = _ToggleBot()
+        app = web.create_web_app(settings, store, bot)
+        post_ep = next(
+            r.endpoint for r in app.routes
+            if getattr(r, "path", None) == "/verify/{token}" and "POST" in getattr(r, "methods", set())
+        )
+        for uid in (301, 302, 303, 304):
+            await store.create(
+                VerificationRecord(
+                    token=f"tok_u{uid}",
+                    chat_id=-100,
+                    user_id=uid,
+                    username=f"u{uid}",
+                    status="pending",
+                    created_at=now,
+                    expire_at=now + timedelta(seconds=600),
+                    verified_at=None,
+                    prompt_message_id=None,
+                )
+            )
+        # 解禁失败不消耗 IP 配额
+        bot.fail = True
+        r_err = await post_ep("tok_u301", _Req("203.0.113.55"))
+        assert r_err.status_code == 500
+        bot.fail = False
+
+        # 同一 IP 通过 2 个不同账号成功
+        assert (await post_ep("tok_u301", _Req("203.0.113.55"))).status_code == 200
+        assert (await post_ep("tok_u302", _Req("203.0.113.55"))).status_code == 200
+        # 同一 IP 第 3 个账号被拦截 -> 429 ip_quota_exceeded
+        r_quota = await post_ep("tok_u303", _Req("203.0.113.55"))
+        assert r_quota.status_code == 429 and json.loads(r_quota.body)["status"] == "ip_quota_exceeded"
+        # 换 IP 可以正常通过
+        assert (await post_ep("tok_u303", _Req("203.0.113.88"))).status_code == 200
+        if app.state.background_tasks:
+            await asyncio.gather(*list(app.state.background_tasks))
+        await store.close()
+    print("PASS: /verify IP 限流与单 IP 短期通过账号上限拦截正常")
+
+
+def test_verify_guard_runtime_settings_hot_reload_and_masking():
+    """测试验证防机刷配置脱敏及管理后台热更新切换人机模式。"""
+    import os
+    from app.config import describe_effective_config, load_settings
+    from app.runtime_settings import apply_hot_values, validate_and_split
+    from app.verify_guard import resolve_captcha_mode
+
+    old_env = {k: os.environ.get(k) for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_USERNAME", "TURNSTILE_SITE_KEY", "TURNSTILE_SECRET_KEY", "VERIFY_CAPTCHA_MODE")}
+    try:
+        os.environ["TELEGRAM_BOT_TOKEN"] = "123456:ABCDEF_dummy_token"
+        os.environ["TELEGRAM_BOT_USERNAME"] = "dummy_guard_bot"
+        os.environ.pop("TURNSTILE_SITE_KEY", None)
+        os.environ.pop("TURNSTILE_SECRET_KEY", None)
+        os.environ["VERIFY_CAPTCHA_MODE"] = "auto"
+        settings = load_settings()
+        assert resolve_captcha_mode(settings) == "builtin"
+
+        # 热更新填上 Turnstile 密钥 -> 立即切换到 turnstile，且不要求重启
+        hot, restart, errors, changed = validate_and_split(
+            settings,
+            {
+                "TURNSTILE_SITE_KEY": "0x4AAAAAAA_site",
+                "TURNSTILE_SECRET_KEY": "0x4AAAAAAA_secret_value_1234",
+                "VERIFY_IP_MAX_PASSES": "5",
+            },
+        )
+        assert not errors and not restart
+        apply_hot_values(settings, hot)
+        assert resolve_captcha_mode(settings) == "turnstile"
+        assert settings.verify_ip_max_passes == 5
+
+        snap = describe_effective_config(settings)
+        assert snap["verify_guard"]["turnstile_secret_key"] != "0x4AAAAAAA_secret_value_1234"
+        assert "***" in snap["verify_guard"]["turnstile_secret_key"]
+    finally:
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    print("PASS: 验证防机刷配置脱敏与管理后台热更新切换正常")
+
+
 async def main():
     await test_summarize_metrics_keyerror()
     await test_recent_events_default_30d()
@@ -2410,6 +2864,11 @@ async def main():
     await test_rejoin_expired_and_valid_pending_tokens()
     await test_expired_token_rejected_in_callback_and_start()
     await test_cleanup_scheduler_resilient_to_exceptions()
+    test_verify_captcha_mode_resolution_and_svg_no_text()
+    await test_verify_builtin_captcha_pow_replay_and_lockout()
+    await test_verify_turnstile_mode_and_cdata_binding()
+    await test_verify_ip_rate_limit_and_pass_quota()
+    test_verify_guard_runtime_settings_hot_reload_and_masking()
     print("\n全部回归验证通过")
 
 

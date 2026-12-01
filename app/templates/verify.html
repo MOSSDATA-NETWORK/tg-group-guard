@@ -131,10 +131,132 @@
         white-space: pre-wrap;
       }
 
+      .challenge-box {
+        margin-top: 18px;
+        padding: 16px;
+        background: var(--surface-2);
+        border: 1px solid var(--rule);
+        border-radius: var(--r);
+      }
+
+      .turnstile-wrap {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        min-height: 68px;
+        gap: 8px;
+      }
+
+      .turnstile-hint {
+        margin: 0;
+        font-size: 12px;
+        color: var(--ink-3);
+      }
+
+      .captcha-row {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+
+      .captcha-frame {
+        flex: 1 1 210px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 6px;
+        background: #f6f8f7;
+        border: 1px solid var(--rule-2);
+        border-radius: var(--r);
+        overflow: hidden;
+      }
+
+      #captcha-img {
+        display: block;
+        width: 232px;
+        max-width: 100%;
+        height: auto;
+        user-select: none;
+        -webkit-user-drag: none;
+      }
+
+      .btn-refresh {
+        width: auto;
+        min-height: 44px;
+        margin-top: 0;
+        padding: 8px 14px;
+        font-size: 13px;
+        font-weight: 500;
+        color: var(--ink);
+        background: var(--surface);
+        border: 1px solid var(--rule-2);
+        border-radius: var(--r);
+        white-space: nowrap;
+      }
+
+      .btn-refresh:hover:not(:disabled) {
+        color: var(--accent);
+        background: var(--accent-soft);
+        border-color: var(--accent);
+        transform: none;
+      }
+
+      .captcha-input-wrap {
+        margin-top: 12px;
+      }
+
+      .captcha-input-wrap label {
+        display: block;
+        margin-bottom: 6px;
+        font-size: 12.5px;
+        font-weight: 500;
+        color: var(--ink-2);
+      }
+
+      #captcha-input {
+        width: 100%;
+        min-height: 46px;
+        padding: 10px 14px;
+        font-family: var(--mono);
+        font-size: 18px;
+        font-weight: 600;
+        letter-spacing: .24em;
+        text-transform: uppercase;
+        color: var(--ink);
+        background: var(--surface);
+        border: 1px solid var(--rule-2);
+        border-radius: var(--r);
+      }
+
+      #captcha-input::placeholder {
+        font-family: var(--sans);
+        font-size: 13.5px;
+        font-weight: 400;
+        letter-spacing: 0;
+        text-transform: none;
+        color: var(--ink-3);
+      }
+
+      .pow-meta {
+        margin: 10px 0 0;
+        font-size: 12px;
+        color: var(--ink-3);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .pow-meta.is-ready {
+        color: var(--pass);
+      }
+
       button {
         width: 100%;
         min-height: 48px;
-        margin-top: 24px;
+        margin-top: 22px;
         padding: 12px 18px;
         color: var(--surface);
         background: var(--accent);
@@ -283,6 +405,39 @@
       <section class="ledger-body">
         <p id="message">{{ message }}</p>
       {% if show_button %}
+        {% if captcha_mode == "turnstile" %}
+        <div class="challenge-box">
+          <div class="turnstile-wrap">
+            <div id="turnstile-box"></div>
+            <p id="turnstile-hint" class="turnstile-hint">正在加载 Cloudflare 人机验证…</p>
+          </div>
+        </div>
+        {% elif captcha_mode == "builtin" and builtin_challenge %}
+        <div class="challenge-box" id="builtin-box">
+          <div class="captcha-row">
+            <div class="captcha-frame">
+              <img id="captcha-img" src="{{ builtin_challenge.captcha_image }}" alt="图形验证码" />
+            </div>
+            <button id="refresh-btn" class="btn-refresh" type="button">换一张</button>
+          </div>
+          <div class="captcha-input-wrap">
+            <label for="captcha-input">图形验证码（不区分大小写）</label>
+            <input
+              id="captcha-input"
+              type="text"
+              inputmode="text"
+              maxlength="6"
+              autocomplete="off"
+              autocapitalize="characters"
+              spellcheck="false"
+              placeholder="请输入图中 4 位字符"
+            />
+          </div>
+          <p id="pow-meta" class="pow-meta">
+            <span id="pow-text">安全校验计算中…</span>
+          </p>
+        </div>
+        {% endif %}
         <button id="verify-btn" type="button" aria-describedby="message">完成验证</button>
       {% endif %}
         <div id="status" role="status" aria-live="polite" aria-atomic="true">
@@ -309,11 +464,22 @@
       </section>
     </main>
 
+    <script id="verify-config" type="application/json">{{ {
+      "captcha_mode": captcha_mode | default("off"),
+      "turnstile_site_key": turnstile_site_key | default(""),
+      "turnstile_action": turnstile_action | default("tg_verify"),
+      "turnstile_cdata": turnstile_cdata | default(""),
+      "builtin_challenge": builtin_challenge | default(none)
+    } | tojson }}</script>
+
     <script>
       const verifyBtn = document.getElementById("verify-btn");
       const statusEl = document.getElementById("status");
       const statusTextEl = document.getElementById("status-text");
       const messageEl = document.getElementById("message");
+      const cfgEl = document.getElementById("verify-config");
+      const cfg = cfgEl ? JSON.parse(cfgEl.textContent || "{}") : {};
+      const captchaMode = cfg.captcha_mode || "off";
 
       function updateStatus(text, state = "busy") {
         const classByState = {
@@ -326,10 +492,293 @@
         statusTextEl.textContent = text;
       }
 
+      // ===== 纯 JS SHA-256（兼容纯 HTTP 非安全上下文，不依赖 crypto.subtle）=====
+      const _SHA256_K = new Uint32Array([
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+      ]);
+
+      function sha256FallbackBytes(asciiStr) {
+        const msgLen = asciiStr.length;
+        const bitLenHi = Math.floor((msgLen * 8) / 0x100000000);
+        const bitLenLo = (msgLen * 8) >>> 0;
+        const paddedLen = Math.ceil((msgLen + 9) / 64) * 64;
+        const bytes = new Uint8Array(paddedLen);
+        for (let i = 0; i < msgLen; i++) {
+          bytes[i] = asciiStr.charCodeAt(i) & 0xff;
+        }
+        bytes[msgLen] = 0x80;
+        const view = new DataView(bytes.buffer);
+        view.setUint32(paddedLen - 8, bitLenHi, false);
+        view.setUint32(paddedLen - 4, bitLenLo, false);
+
+        let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+        let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+        const w = new Uint32Array(64);
+
+        for (let offset = 0; offset < paddedLen; offset += 64) {
+          for (let i = 0; i < 16; i++) {
+            w[i] = view.getUint32(offset + i * 4, false);
+          }
+          for (let i = 16; i < 64; i++) {
+            const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+            const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+            w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+          }
+          let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+          for (let i = 0; i < 64; i++) {
+            const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+            const ch = (e & f) ^ (~e & g);
+            const t1 = (h + S1 + ch + _SHA256_K[i] + w[i]) >>> 0;
+            const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+            const maj = (a & b) ^ (a & c) ^ (b & c);
+            const t2 = (S0 + maj) >>> 0;
+            h = g; g = f; f = e; e = (d + t1) >>> 0;
+            d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+          }
+          h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+          h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+        }
+        const out = new Uint8Array(32);
+        const dv = new DataView(out.buffer);
+        dv.setUint32(0, h0, false); dv.setUint32(4, h1, false);
+        dv.setUint32(8, h2, false); dv.setUint32(12, h3, false);
+        dv.setUint32(16, h4, false); dv.setUint32(20, h5, false);
+        dv.setUint32(24, h6, false); dv.setUint32(28, h7, false);
+        return out;
+      }
+
+      function hasLeadingZeroBits(bytes, difficulty) {
+        let bits = 0;
+        for (let i = 0; i < bytes.length; i++) {
+          const b = bytes[i];
+          if (b === 0) {
+            bits += 8;
+            if (bits >= difficulty) return true;
+          } else {
+            bits += Math.clz32(b) - 24;
+            return bits >= difficulty;
+          }
+        }
+        return bits >= difficulty;
+      }
+
+      // ===== 内置验证码 + PoW 管理 =====
+      let currentChallenge = cfg.builtin_challenge || null;
+      let powRunId = 0;
+      let powPromise = null;
+      let solvedPowNonce = "";
+
+      const captchaImg = document.getElementById("captcha-img");
+      const captchaInput = document.getElementById("captcha-input");
+      const refreshBtn = document.getElementById("refresh-btn");
+      const powMeta = document.getElementById("pow-meta");
+      const powText = document.getElementById("pow-text");
+
+      function setPowUi(text, ready) {
+        if (!powText || !powMeta) return;
+        powText.textContent = text;
+        powMeta.classList.toggle("is-ready", Boolean(ready));
+      }
+
+      async function solvePow(challenge, runId) {
+        const diff = Number(challenge.pow_difficulty || 0);
+        if (diff <= 0) {
+          if (runId === powRunId) {
+            solvedPowNonce = "0";
+            setPowUi("安全校验已就绪", true);
+          }
+          return "0";
+        }
+        setPowUi("安全校验准备中…", false);
+        const prefix = `${challenge.challenge_id}:${challenge.pow_salt}:`;
+        const useSubtle = Boolean(window.crypto && window.crypto.subtle && typeof TextEncoder !== "undefined");
+        const encoder = useSubtle ? new TextEncoder() : null;
+        let nonce = 0;
+        const batchSize = useSubtle ? 250 : 400;
+
+        while (runId === powRunId) {
+          if (useSubtle) {
+            for (let i = 0; i < batchSize && runId === powRunId; i++, nonce++) {
+              const buf = await window.crypto.subtle.digest("SHA-256", encoder.encode(prefix + nonce));
+              if (hasLeadingZeroBits(new Uint8Array(buf), diff)) {
+                if (runId === powRunId) {
+                  solvedPowNonce = String(nonce);
+                  setPowUi("安全校验已就绪", true);
+                }
+                return String(nonce);
+              }
+            }
+          } else {
+            for (let i = 0; i < batchSize && runId === powRunId; i++, nonce++) {
+              const digest = sha256FallbackBytes(prefix + nonce);
+              if (hasLeadingZeroBits(digest, diff)) {
+                if (runId === powRunId) {
+                  solvedPowNonce = String(nonce);
+                  setPowUi("安全校验已就绪", true);
+                }
+                return String(nonce);
+              }
+            }
+          }
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+        return "";
+      }
+
+      function applyBuiltinChallenge(ch, { focus = false } = {}) {
+        currentChallenge = ch;
+        solvedPowNonce = "";
+        powRunId += 1;
+        if (captchaImg && ch && ch.captcha_image) {
+          captchaImg.src = ch.captcha_image;
+        }
+        if (captchaInput) {
+          captchaInput.value = "";
+          if (focus) {
+            captchaInput.focus();
+          }
+        }
+        if (ch) {
+          powPromise = solvePow(ch, powRunId);
+        }
+      }
+
+      if (captchaMode === "builtin" && currentChallenge) {
+        applyBuiltinChallenge(currentChallenge);
+      }
+
+      if (refreshBtn) {
+        refreshBtn.addEventListener("click", async () => {
+          refreshBtn.disabled = true;
+          try {
+            const resp = await fetch(`${window.location.pathname}/challenge`, {
+              method: "POST",
+              headers: { "Accept": "application/json" },
+            });
+            let data = {};
+            try { data = await resp.json(); } catch (_e) { data = {}; }
+            if (data.status === "ok" && data.challenge) {
+              applyBuiltinChallenge(data.challenge, { focus: true });
+            } else if (data.status === "too_many_attempts") {
+              updateStatus(data.message || "验证失败次数过多，该链接已锁定。", "err");
+              if (verifyBtn) verifyBtn.disabled = true;
+              if (captchaInput) captchaInput.disabled = true;
+              refreshBtn.disabled = true;
+              return;
+            } else if (data.status === "expired") {
+              updateStatus("验证链接已过期，请回到 Telegram 重新加入群组获取。", "err");
+              if (verifyBtn) verifyBtn.disabled = true;
+              refreshBtn.disabled = true;
+              return;
+            } else {
+              updateStatus(data.message || data.detail || "刷新验证码失败，请稍后再试。", "err");
+            }
+          } catch (_err) {
+            updateStatus("刷新验证码失败，请检查网络连接。", "err");
+          }
+          refreshBtn.disabled = false;
+        });
+      }
+
+      if (captchaInput && verifyBtn) {
+        captchaInput.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" && !verifyBtn.disabled) {
+            ev.preventDefault();
+            verifyBtn.click();
+          }
+        });
+      }
+
+      // ===== Cloudflare Turnstile 显式挂载 =====
+      let turnstileToken = "";
+      let turnstileWidgetId = null;
+      const turnstileHint = document.getElementById("turnstile-hint");
+
+      function resetTurnstile() {
+        turnstileToken = "";
+        if (window.turnstile && turnstileWidgetId !== null) {
+          try {
+            window.turnstile.reset(turnstileWidgetId);
+          } catch (_err) {}
+        }
+      }
+
+      if (captchaMode === "turnstile" && cfg.turnstile_site_key && verifyBtn) {
+        window.onTurnstileLoaded = function () {
+          if (!window.turnstile) return;
+          if (turnstileHint) turnstileHint.textContent = "请勾选或等待下方验证完成";
+          turnstileWidgetId = window.turnstile.render("#turnstile-box", {
+            sitekey: cfg.turnstile_site_key,
+            action: cfg.turnstile_action || "tg_verify",
+            cdata: cfg.turnstile_cdata || "",
+            theme: "auto",
+            callback: function (token) {
+              turnstileToken = token || "";
+              if (turnstileHint) turnstileHint.textContent = "人机验证已就绪，请点击下方「完成验证」";
+            },
+            "expired-callback": function () {
+              turnstileToken = "";
+              if (turnstileHint) turnstileHint.textContent = "验证已过期，请重新勾选人机验证";
+            },
+            "error-callback": function () {
+              turnstileToken = "";
+              if (turnstileHint) turnstileHint.textContent = "人机验证加载异常，请刷新页面或重试";
+            },
+          });
+        };
+        const tsScript = document.createElement("script");
+        tsScript.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=onTurnstileLoaded";
+        tsScript.async = true;
+        tsScript.defer = true;
+        tsScript.onerror = function () {
+          if (turnstileHint) {
+            turnstileHint.textContent = "无法连接 Cloudflare 验证服务，请检查网络或代理后刷新页面。";
+          }
+        };
+        document.head.appendChild(tsScript);
+      }
+
+      // ===== 提交验证 =====
       if (verifyBtn) {
         verifyBtn.addEventListener("click", async () => {
+          const reqPayload = {};
+
+          if (captchaMode === "turnstile") {
+            if (!turnstileToken) {
+              updateStatus("请先完成上方人机验证，再点击「完成验证」。", "err");
+              return;
+            }
+            reqPayload.cf_turnstile_response = turnstileToken;
+          } else if (captchaMode === "builtin") {
+            const answer = captchaInput ? captchaInput.value.trim() : "";
+            if (!answer) {
+              updateStatus("请输入图片中的 4 位验证码。", "err");
+              if (captchaInput) captchaInput.focus();
+              return;
+            }
+            if (!currentChallenge) {
+              updateStatus("验证码未就绪，请点击「换一张」刷新。", "err");
+              return;
+            }
+            verifyBtn.disabled = true;
+            if (!solvedPowNonce && powPromise) {
+              updateStatus("正在完成安全校验，请稍候...", "busy");
+              await powPromise;
+            }
+            reqPayload.challenge_id = currentChallenge.challenge_id;
+            reqPayload.captcha_answer = answer;
+            reqPayload.pow_nonce = solvedPowNonce;
+          }
+
           verifyBtn.disabled = true;
-          updateStatus("验证中，请稍候...");
+          updateStatus("验证中，请稍候...", "busy");
 
           const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
           const timeoutId = controller ? setTimeout(() => controller.abort(), 25000) : null;
@@ -337,7 +786,11 @@
           try {
             const response = await fetch(window.location.pathname, {
               method: "POST",
-              headers: { "Accept": "application/json" },
+              headers: {
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify(reqPayload),
               signal: controller ? controller.signal : undefined,
             });
 
@@ -351,17 +804,53 @@
             if (data.status === "ok") {
               updateStatus("验证成功：请返回 Telegram 查看机器人的提示。", "ok");
               messageEl.textContent = "验证已完成，感谢配合。";
+              if (captchaInput) captchaInput.disabled = true;
+              if (refreshBtn) refreshBtn.disabled = true;
             } else if (data.status === "expired") {
               updateStatus("验证失败：链接已过期，请回到 Telegram 重新加入群组获取新的验证链接。", "err");
               messageEl.textContent = "链接已过期。";
+              if (captchaInput) captchaInput.disabled = true;
+              if (refreshBtn) refreshBtn.disabled = true;
             } else if (data.status === "already_verified") {
               updateStatus("已完成：该链接已经使用过了。", "ok");
               messageEl.textContent = "链接已完成验证。";
+            } else if (data.status === "too_many_attempts") {
+              updateStatus(data.message || "验证失败次数过多，该链接已锁定，请重新加入群组获取新链接。", "err");
+              messageEl.textContent = "该验证链接已锁定。";
+              if (captchaInput) captchaInput.disabled = true;
+              if (refreshBtn) refreshBtn.disabled = true;
+            } else if (data.status === "too_fast") {
+              updateStatus(data.message || "操作过快，请稍候一两秒后再点击完成验证。", "err");
+              verifyBtn.disabled = false;
+            } else if (data.status === "captcha_failed") {
+              const remain = typeof data.remaining_attempts === "number"
+                ? `（剩余 ${data.remaining_attempts} 次机会）`
+                : "";
+              updateStatus((data.message || "人机验证未通过，请重试。") + remain, "err");
+              if (captchaMode === "turnstile") {
+                resetTurnstile();
+              } else if (data.next_challenge) {
+                applyBuiltinChallenge(data.next_challenge, { focus: true });
+              }
+              verifyBtn.disabled = false;
+            } else if (data.status === "ip_quota_exceeded" || data.status === "rate_limited" || response.status === 429) {
+              updateStatus(data.message || data.detail || "当前网络操作过于频繁，请稍后再试。", "err");
+              if (captchaMode === "turnstile") resetTurnstile();
+              verifyBtn.disabled = false;
+            } else if (data.status === "captcha_unavailable") {
+              updateStatus(data.message || "人机验证服务未配置完成，请联系管理员。", "err");
+              verifyBtn.disabled = false;
             } else if (data.status === "bot_error") {
               updateStatus(data.message || "机器人暂时无法解除限制，请稍后重试或联系管理员。", "err");
+              if (captchaMode === "turnstile") {
+                resetTurnstile();
+              } else if (data.next_challenge) {
+                applyBuiltinChallenge(data.next_challenge);
+              }
               verifyBtn.disabled = false;
             } else {
-              updateStatus(data.detail || "验证失败：未知状态，请稍后重试或联系管理员。", "err");
+              updateStatus(data.message || data.detail || "验证失败：未知状态，请稍后重试或联系管理员。", "err");
+              if (captchaMode === "turnstile") resetTurnstile();
               verifyBtn.disabled = false;
             }
           } catch (error) {
@@ -371,6 +860,7 @@
             } else {
               updateStatus("验证失败：请求失败，请稍后刷新页面再试。", "err");
             }
+            if (captchaMode === "turnstile") resetTurnstile();
             verifyBtn.disabled = false;
           } finally {
             if (timeoutId !== null) {

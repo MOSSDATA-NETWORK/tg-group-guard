@@ -65,6 +65,31 @@ FIELDS: tuple[FieldSpec, ...] = (
               "警告封禁阈值", "本月累计警告达到该次数后自动封禁", False, min_value=1),
     FieldSpec("SYNC_BAN_TO_LINKED_CHANNEL", "sync_ban_to_linked_channel", "bool", "入群验证",
               "封禁/解封同步到关联频道", "群内封禁/踢出/临时封禁/手动解封成功后,同步到群的关联频道(需 bot 在频道有管理员权限,无权限静默跳过)", False),
+    FieldSpec("VERIFY_CAPTCHA_MODE", "verify_captcha_mode", "select", "入群验证",
+              "人机校验模式", "auto=配齐 Turnstile 密钥走 Turnstile，未配自动降级内置图形+PoW；turnstile=强制 Turnstile；builtin=强制内置挑战；off=关闭", False,
+              choices=("auto", "turnstile", "builtin", "off")),
+    FieldSpec("TURNSTILE_SITE_KEY", "turnstile_site_key", "str", "入群验证",
+              "Turnstile Site Key", "Cloudflare Turnstile 站点公钥；auto 模式下与 Secret Key 同时配置即自动启用，留空则降级内置挑战", False, nullable=True),
+    FieldSpec("TURNSTILE_SECRET_KEY", "turnstile_secret_key", "secret", "入群验证",
+              "Turnstile Secret Key", "Cloudflare Turnstile 服务端密钥；留空表示保持现有密钥不变", False, nullable=True),
+    FieldSpec("VERIFY_BUILTIN_POW_DIFFICULTY", "verify_builtin_pow_difficulty", "int", "入群验证",
+              "内置验证 PoW 难度（bits）", "内置挑战的 SHA-256 工作量证明前导零位数（0~22，默认 14 约耗时 0.2 秒；0 表示关闭 PoW）", False,
+              min_value=0, max_value=22),
+    FieldSpec("VERIFY_MIN_SUBMIT_SECONDS", "verify_min_submit_seconds", "float", "入群验证",
+              "最短提交耗时（秒）", "内置挑战签发后早于该秒数提交将被拒绝，防止毫秒级脚本抢答（0~30）", False,
+              min_value=0.0, max_value=30.0),
+    FieldSpec("VERIFY_MAX_ATTEMPTS", "verify_max_attempts", "int", "入群验证",
+              "单链接最大试错次数", "单个验证 token 人机校验累计失败达此次数后锁定，防止暴力猜题（1~20）", False,
+              min_value=1, max_value=20),
+    FieldSpec("VERIFY_RATE_LIMIT_PER_MIN", "verify_rate_limit_per_min", "int", "入群验证",
+              "验证接口 IP 限流（次/分）", "单 IP 每分钟访问 /verify/* 的最大次数，超限返回 429；0 表示关闭", False,
+              min_value=0),
+    FieldSpec("VERIFY_IP_MAX_PASSES", "verify_ip_max_passes", "int", "入群验证",
+              "单 IP 短期通过账号上限", "时间窗内同一 IP 最多允许放行的不同 TG 账号数，防机房/代理批量过审；0 表示关闭", False,
+              min_value=0),
+    FieldSpec("VERIFY_IP_PASS_WINDOW_SECONDS", "verify_ip_pass_window_seconds", "int", "入群验证",
+              "单 IP 通过统计窗口（秒）", "单 IP 通过账号数配额的滑动统计窗口，默认 600 秒（10 分钟），下限 60", False,
+              min_value=60),
     # ===== 广告守卫 =====
     FieldSpec("AI_ENABLED", "ai_enabled", "bool", "广告守卫",
               "AI 总开关", "关闭后所有依赖 LLM 的检测都不再执行", False),
@@ -318,6 +343,9 @@ def _apply_field(settings: Settings, spec: FieldSpec, raw: str) -> None:
         setattr(settings, spec.attr, value or None)
         # 端点/密钥变化会影响广告守卫有效值（补齐应开启，清空应关闭）
         recompute_ad_guard_enabled(settings)
+        return
+    if spec.key in {"TURNSTILE_SITE_KEY", "TURNSTILE_SECRET_KEY"}:
+        setattr(settings, spec.attr, value or None)
         return
     if spec.key == "AD_GUARD_RULES_FILE":
         setattr(settings, spec.attr, value)

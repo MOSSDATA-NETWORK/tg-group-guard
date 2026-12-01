@@ -144,6 +144,13 @@ diff .env.example .env
 | `VERIFICATION_TIMEOUT_SECONDS` | `600` | 验证 token 有效期；超时未验证自动踢出 |
 | `CLEANUP_INTERVAL_SECONDS` | `300` | 过期验证清理任务的运行间隔 |
 | `ALLOWED_CHAT_IDS` | 空 | 授权群 ID（逗号分隔）；留空不限制，后台登录也依赖此列表 |
+| `VERIFY_CAPTCHA_MODE` | `auto` | 人机校验模式：`auto`（配齐 Turnstile 走 Turnstile，未配自动降级内置图形验证码 + PoW）/ `turnstile` / `builtin` / `off` |
+| `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY` | 空 | Cloudflare Turnstile 密钥（免费申请，支持在 Admin 后台热配置） |
+| `VERIFY_BUILTIN_POW_DIFFICULTY` | `14` | 内置验证 SHA-256 工作量证明难度（bits，0~22，0 关闭） |
+| `VERIFY_MIN_SUBMIT_SECONDS` | `1.5` | 内置验证最短提交耗时（秒），防脚本秒点 |
+| `VERIFY_MAX_ATTEMPTS` | `5` | 单验证链接最大试错次数，超限自动锁定 |
+| `VERIFY_RATE_LIMIT_PER_MIN` | `20` | `/verify/*` 按 IP 每分钟请求上限，0 关闭 |
+| `VERIFY_IP_MAX_PASSES` / `VERIFY_IP_PASS_WINDOW_SECONDS` | `3` / `600` | 单 IP 在统计窗口内最多允许通过验证的不同账号数，防批量过审 |
 
 ### 消息生命周期
 
